@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="idea-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fe315d"/>
+      <stop offset="52%" stop-color="#a832ff"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#idea-bg)"/>
+  <rect x="28" y="28" width="72" height="72" rx="14" fill="#0f172a"/>
+  <!-- "IJ" monogram + bottom underline bar -->
+  <path d="M44 45V69" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round"/>
+  <path d="M74 45V62C74 67.5 70.2 70.5 64.8 70.5C61.2 70.5 58.6 69 57 66.8" fill="none" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M42 84H68" stroke="#fe315d" stroke-width="6.5" stroke-linecap="round"/>
+</svg>

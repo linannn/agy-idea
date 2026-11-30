@@ -1,0 +1,18 @@
+{
+  "name": "agy-idea",
+  "displayName": "Agy IDEA",
+  "version": "1.0.0",
+  "description": "Zero-click IntelliJ IDEA smart bridge for Antigravity: in-memory PSI diagnostics, Fernflower JAR/JDK decompilation, call hierarchy, safe rename refactoring, and auto-compile Stop guard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect the class currently open in my IntelliJ IDEA editor and check for PSI errors",
+    "Find callers of this interface method across modules using IntelliJ call hierarchy",
+    "Decompile this external Maven dependency class from its JAR and explain its implementation"
+  ],
+  "author": {
+    "name": "linannn",
+    "url": "https://github.com/linannn"
+  },
+  "homepage": "https://github.com/linannn/agy-idea",
+  "repository": "https://github.com/linannn/agy-idea"
+}

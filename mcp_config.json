@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agy-idea": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-bridge.mjs"
+      ]
+    }
+  }
+}

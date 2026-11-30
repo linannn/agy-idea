@@ -1,0 +1,455 @@
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+
+export const BASE_MCP_PORT = 64342;
+export const DEFAULT_CANDIDATE_PORTS = [
+  64342,
+  64362,
+  64382,
+  64402,
+  64343,
+  64344,
+  64363,
+];
+
+const PROJECT_MARKERS = [
+  '.idea',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  'settings.gradle',
+  'settings.gradle.kts',
+];
+
+const IDE_PREFIX_PRIORITY = [
+  'IntelliJIdea',
+  'IdeaIC',
+  'AndroidStudio',
+  'Kotlin',
+  'PyCharm',
+  'GoLand',
+  'WebStorm',
+  'CLion',
+  'RustRover',
+  'PhpStorm',
+  'RubyMine',
+  'Rider',
+  'DataGrip',
+];
+
+const realpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+
+export function resolveDataDir(env = process.env) {
+  const raw = (env.PLUGIN_DATA || '').trim();
+  if (raw && !raw.includes('${')) {
+    return resolve(raw);
+  }
+  if (process.platform === 'win32') {
+    const base = env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    return join(base, 'agy-idea');
+  }
+  const cacheHome = env.XDG_CACHE_HOME || join(homedir(), '.cache');
+  return join(cacheHome, 'agy-idea');
+}
+
+export function canonicalizePath(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return '';
+  let cleaned = targetPath.trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('file://')) {
+    try {
+      const u = new URL(cleaned);
+      cleaned = decodeURIComponent(u.pathname);
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(cleaned)) {
+        cleaned = cleaned.slice(1);
+      }
+    } catch {
+      cleaned = cleaned.replace(/^file:\/\//, '');
+    }
+  }
+  const abs = resolve(cleaned);
+  if (existsSync(abs)) {
+    try {
+      return realpathNative(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const tail = [];
+  let cur = abs;
+  while (cur !== dirname(cur) && !existsSync(cur)) {
+    const base = basename(cur);
+    if (base) tail.unshift(base);
+    cur = dirname(cur);
+  }
+  let baseReal = cur;
+  if (existsSync(cur)) {
+    try {
+      baseReal = realpathNative(cur);
+    } catch {
+      baseReal = cur;
+    }
+  }
+  return tail.length ? join(baseReal, ...tail) : baseReal;
+}
+
+export function toPosixPath(p) {
+  return String(p || '').split(sep).join(posix.sep).replace(/\\/g, '/');
+}
+
+export function isVirtualIdePath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const trimmed = filePath.trim();
+  return (
+    trimmed.startsWith('jar://')
+    || trimmed.startsWith('jrt://')
+    || trimmed.startsWith('zip://')
+    || trimmed.includes('.jar!/')
+    || trimmed.includes('.jar!\\')
+    || trimmed.includes('.zip!/')
+  );
+}
+
+export function isSubpathOrEqual(parentPath, childPath) {
+  const canonParent = canonicalizePath(parentPath);
+  const canonChild = canonicalizePath(childPath);
+  if (!canonParent || !canonChild) return false;
+  if (canonParent === canonChild) return true;
+  const rel = relative(canonParent, canonChild);
+  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
+}
+
+export function toProjectRelativePath(projectRoot, filePath) {
+  if (!filePath || typeof filePath !== 'string') return filePath;
+  const trimmed = filePath.trim();
+  if (!trimmed || isVirtualIdePath(trimmed)) return trimmed;
+
+  const normalizedInput = trimmed.startsWith('file://') ? canonicalizePath(trimmed) : trimmed;
+  if (!isAbsolute(normalizedInput)) {
+    return toPosixPath(normalizedInput).replace(/^\.\//, '');
+  }
+  if (!projectRoot) {
+    return toPosixPath(normalizedInput);
+  }
+  const canonRoot = canonicalizePath(projectRoot);
+  const canonTarget = canonicalizePath(normalizedInput);
+  if (!canonRoot || !canonTarget) return toPosixPath(normalizedInput);
+  if (canonRoot === canonTarget) return '.';
+
+  const rel = relative(canonRoot, canonTarget);
+  if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel)) {
+    return toPosixPath(rel);
+  }
+  return toPosixPath(normalizedInput);
+}
+
+/**
+ * Walks upward from a file/directory path to locate the nearest JVM/IDEA project root.
+ * Prefers `.idea` directory if present in ancestors; otherwise uses the outermost settings.gradle(.kts)
+ * or nearest pom.xml / build.gradle(.kts).
+ */
+export function inferProjectRootFromPath(targetPath) {
+  if (!targetPath || isVirtualIdePath(targetPath)) return '';
+  const canon = canonicalizePath(targetPath);
+  if (!canon) return '';
+
+  let cur = canon;
+  let ideaDirMatch = '';
+  let settingsMatch = '';
+  let buildMatch = '';
+
+  for (let depth = 0; depth < 25; depth++) {
+    if (existsSync(join(cur, '.idea'))) {
+      ideaDirMatch = cur;
+      break;
+    }
+    if (existsSync(join(cur, 'settings.gradle')) || existsSync(join(cur, 'settings.gradle.kts'))) {
+      settingsMatch = cur;
+    }
+    if (!buildMatch && PROJECT_MARKERS.some((m) => existsSync(join(cur, m)))) {
+      buildMatch = cur;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  return ideaDirMatch || settingsMatch || buildMatch || '';
+}
+
+/**
+ * Matches a target file or workspace directory against IDEA's reported open project paths.
+ * Prefers the deepest open project containing targetPath, or an open project nested inside workspacePath.
+ */
+export function matchOpenProjectRoot(openProjectPaths, candidates = []) {
+  if (!Array.isArray(openProjectPaths) || openProjectPaths.length === 0) return '';
+  const canonProjects = openProjectPaths
+    .map((p) => ({ raw: p, canon: canonicalizePath(p) }))
+    .filter((p) => p.canon);
+  if (canonProjects.length === 0) return '';
+
+  const validCandidates = candidates.map((c) => canonicalizePath(c)).filter(Boolean);
+
+  // 1. Exact or ancestor match (candidate is inside openProject): prefer deepest (longest) openProject
+  for (const cand of validCandidates) {
+    const containing = canonProjects
+      .filter((proj) => isSubpathOrEqual(proj.canon, cand))
+      .sort((a, b) => b.canon.length - a.canon.length);
+    if (containing.length > 0) {
+      return containing[0].canon;
+    }
+  }
+
+  // 2. Reverse containment (openProject is a submodule inside workspace root): if unambiguous (1 match), use it
+  for (const cand of validCandidates) {
+    const nested = canonProjects.filter((proj) => isSubpathOrEqual(cand, proj.canon));
+    if (nested.length === 1) {
+      return nested[0].canon;
+    }
+  }
+
+  return '';
+}
+
+/**
+ * Extracts `OpenProjects` paths from IDEA's `noSuitableProjectError` structuredContent or message text.
+ */
+export function extractOpenProjectsFromError(toolResultOrError) {
+  const paths = [];
+  const collect = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj.projects)) {
+      for (const item of obj.projects) {
+        if (typeof item === 'string' && item.trim()) paths.push(item.trim());
+        else if (item && typeof item.path === 'string' && item.path.trim()) paths.push(item.path.trim());
+      }
+    }
+  };
+
+  if (toolResultOrError && typeof toolResultOrError === 'object') {
+    collect(toolResultOrError.structuredContent);
+    collect(toolResultOrError.data);
+    const texts = [];
+    if (typeof toolResultOrError.message === 'string') texts.push(toolResultOrError.message);
+    if (Array.isArray(toolResultOrError.content)) {
+      for (const block of toolResultOrError.content) {
+        if (block && typeof block.text === 'string') texts.push(block.text);
+      }
+    }
+    for (const text of texts) {
+      const idx = text.indexOf('{"projects"');
+      if (idx >= 0) {
+        const endIdx = text.indexOf('}', text.lastIndexOf('}'));
+        const slice = endIdx >= idx ? text.slice(idx, endIdx + 1) : text.slice(idx);
+        try {
+          collect(JSON.parse(slice));
+        } catch {
+          // Fallback regex extraction for {"projects":[{"path":"..."}]}
+          const re = /"path"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+          let m;
+          while ((m = re.exec(slice)) !== null) {
+            try {
+              paths.push(JSON.parse(`"${m[1]}"`));
+            } catch {
+              paths.push(m[1]);
+            }
+          }
+        }
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+
+export function isNoSuitableProjectError(toolResultOrError) {
+  const texts = [];
+  if (typeof toolResultOrError === 'string') texts.push(toolResultOrError);
+  else if (toolResultOrError && typeof toolResultOrError === 'object') {
+    if (typeof toolResultOrError.message === 'string') texts.push(toolResultOrError.message);
+    if (Array.isArray(toolResultOrError.content)) {
+      for (const b of toolResultOrError.content) {
+        if (b && typeof b.text === 'string') texts.push(b.text);
+      }
+    }
+  }
+  const combined = texts.join('\n');
+  return (
+    combined.includes('Unable to determine the target project')
+    || combined.includes('No exact project is specified')
+    || combined.includes('No suitable project')
+    || combined.includes('project directory cannot be determined')
+    || (combined.includes('projectPath') && combined.includes('"projects"'))
+  );
+}
+
+export function getJetBrainsConfigBaseDirs(env = process.env) {
+  if (env.AGY_JETBRAINS_CONFIG_DIR) {
+    return [resolve(env.AGY_JETBRAINS_CONFIG_DIR)];
+  }
+  const dirs = [];
+  if (process.platform === 'darwin') {
+    dirs.push(join(homedir(), 'Library', 'Application Support', 'JetBrains'));
+  } else if (process.platform === 'win32') {
+    const appData = env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+    dirs.push(join(appData, 'JetBrains'));
+  } else {
+    const xdgConfig = env.XDG_CONFIG_HOME || join(homedir(), '.config');
+    dirs.push(join(xdgConfig, 'JetBrains'));
+  }
+  return dirs;
+}
+
+export function parseMcpServerXml(xmlContent) {
+  if (!xmlContent || typeof xmlContent !== 'string') {
+    return { enabled: null, port: null, braveMode: null };
+  }
+  const result = { enabled: null, port: null, braveMode: null };
+  const optionRegex = /<option\b([^>]*?)\/?>/gi;
+  let match;
+  while ((match = optionRegex.exec(xmlContent)) !== null) {
+    const attrs = match[1];
+    const nameMatch = /\bname\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    const valMatch = /\bvalue\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    if (!nameMatch || !valMatch) continue;
+    const name = nameMatch[1];
+    const val = valMatch[1];
+    if (name === 'enableMcpServer') {
+      result.enabled = val === 'true';
+    } else if (name === 'mcpServerPort') {
+      const p = Number.parseInt(val, 10);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) {
+        result.port = p;
+      }
+    } else if (name === 'enableBraveMode') {
+      result.braveMode = val === 'true';
+    }
+  }
+  return result;
+}
+
+function scoreIdeDirName(dirName) {
+  for (let i = 0; i < IDE_PREFIX_PRIORITY.length; i++) {
+    const prefix = IDE_PREFIX_PRIORITY[i];
+    if (dirName.startsWith(prefix)) {
+      const verStr = dirName.slice(prefix.length);
+      const verNum = Number.parseFloat(verStr) || 0;
+      return (IDE_PREFIX_PRIORITY.length - i) * 10000 + verNum;
+    }
+  }
+  return 0;
+}
+
+export function scanConfiguredMcpPorts(env = process.env) {
+  const configuredPorts = [];
+  const disabledPorts = new Set();
+
+  for (const baseDir of getJetBrainsConfigBaseDirs(env)) {
+    if (!existsSync(baseDir)) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(baseDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort((a, b) => scoreIdeDirName(b) - scoreIdeDirName(a));
+    } catch {
+      continue;
+    }
+
+    for (const dirName of entries) {
+      if (scoreIdeDirName(dirName) === 0) continue;
+      const xmlPath = join(baseDir, dirName, 'options', 'mcpServer.xml');
+      if (!existsSync(xmlPath)) continue;
+      try {
+        const parsed = parseMcpServerXml(readFileSync(xmlPath, 'utf-8'));
+        const port = parsed.port || BASE_MCP_PORT;
+        if (parsed.enabled === false) {
+          disabledPorts.add(port);
+        } else {
+          if (!configuredPorts.includes(port)) {
+            configuredPorts.push(port);
+          }
+        }
+      } catch {
+        // Ignore unreadable config files
+      }
+    }
+  }
+
+  return { configuredPorts, disabledPorts };
+}
+
+export function getCandidateStreamUrls(env = process.env) {
+  const explicitUrl = (env.AGY_IDEA_MCP_URL || '').trim();
+  if (explicitUrl) {
+    return [explicitUrl];
+  }
+
+  const ports = [];
+  const addPort = (p) => {
+    const n = Number.parseInt(String(p), 10);
+    if (Number.isInteger(n) && n > 0 && n <= 65535 && !ports.includes(n)) {
+      ports.push(n);
+    }
+  };
+
+  if (env.AGY_IDEA_PORTS) {
+    for (const part of env.AGY_IDEA_PORTS.split(',')) {
+      addPort(part.trim());
+    }
+    return ports.map((port) => `http://127.0.0.1:${port}/stream`);
+  }
+
+  const { configuredPorts } = scanConfiguredMcpPorts(env);
+  for (const p of configuredPorts) addPort(p);
+  for (const p of DEFAULT_CANDIDATE_PORTS) addPort(p);
+
+  return ports.map((port) => `http://127.0.0.1:${port}/stream`);
+}
+
+export function findDisabledMcpPlugins(env = process.env) {
+  const found = [];
+  for (const baseDir of getJetBrainsConfigBaseDirs(env)) {
+    if (!existsSync(baseDir)) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(baseDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort((a, b) => scoreIdeDirName(b) - scoreIdeDirName(a));
+    } catch {
+      continue;
+    }
+    for (const dirName of entries) {
+      if (!dirName.startsWith('IntelliJIdea') && !dirName.startsWith('IdeaIC')) continue;
+      const disabledFile = join(baseDir, dirName, 'disabled_plugins.txt');
+      if (!existsSync(disabledFile)) break;
+      try {
+        const lines = readFileSync(disabledFile, 'utf-8')
+          .split(/\r?\n/)
+          .map((l) => l.trim());
+        if (lines.includes('com.intellij.mcpServer')) {
+          found.push(`${dirName}: com.intellij.mcpServer`);
+        }
+      } catch {
+        // ignore
+      }
+      break; // Only inspect newest IntelliJ config dir
+    }
+  }
+  return found;
+}
+
+export function loadActiveWorkspaceHint(dataDir = resolveDataDir()) {
+  const file = join(dataDir, 'active-workspace.json');
+  try {
+    if (!existsSync(file)) return { workspacePaths: [], cwd: '' };
+    const parsed = JSON.parse(readFileSync(file, 'utf-8'));
+    return {
+      workspacePaths: Array.isArray(parsed?.workspacePaths) ? parsed.workspacePaths.filter(Boolean) : [],
+      cwd: typeof parsed?.cwd === 'string' ? parsed.cwd : '',
+    };
+  } catch {
+    return { workspacePaths: [], cwd: '' };
+  }
+}

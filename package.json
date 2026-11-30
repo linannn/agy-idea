@@ -1,0 +1,36 @@
+{
+  "name": "agy-idea",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "linannn <https://github.com/linannn>",
+  "homepage": "https://github.com/linannn/agy-idea#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/linannn/agy-idea.git"
+  },
+  "bugs": {
+    "url": "https://github.com/linannn/agy-idea/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "description": "Zero-click IntelliJ IDEA smart MCP bridge & in-memory compile redline Stop guard for Google Antigravity.",
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "mcp",
+    "intellij",
+    "intellij-idea",
+    "jetbrains",
+    "java",
+    "kotlin",
+    "jvm"
+  ],
+  "scripts": {
+    "test": "node test/test-suite.mjs",
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "validate": "agy plugin validate --strict ."
+  }
+}

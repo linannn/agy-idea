@@ -1,0 +1,1107 @@
+{
+  "capturedFrom": {
+    "name": "IntelliJ IDEA MCP Server",
+    "version": "2026.2.1"
+  },
+  "protocolVersion": "2025-03-26",
+  "totalToolCount": 56,
+  "tools": {
+    "execute_run_configuration": {
+      "required": [],
+      "properties": {
+        "configurationName": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "waitForExit": {
+          "type": "boolean"
+        },
+        "programArguments": {
+          "type": "string"
+        },
+        "workingDirectory": {
+          "type": "string"
+        },
+        "envs": {
+          "type": "object"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_run_configurations": {
+      "required": [],
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "analyze_calls": {
+      "required": [
+        "symbolFqn",
+        "analysisKind"
+      ],
+      "properties": {
+        "symbolFqn": {
+          "type": "string"
+        },
+        "analysisKind": {
+          "type": "string",
+          "enum": [
+            "INCOMING_CALLS",
+            "OUTGOING_CALLS"
+          ]
+        },
+        "depth": {
+          "type": "integer"
+        },
+        "maxChildren": {
+          "type": "integer"
+        },
+        "maxNodes": {
+          "type": "integer"
+        },
+        "treePath": {
+          "type": "array"
+        },
+        "childOffset": {
+          "type": "integer"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "build_project": {
+      "required": [],
+      "properties": {
+        "rebuild": {
+          "type": "boolean"
+        },
+        "filesToRebuild": {
+          "type": "array"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_file_problems": {
+      "required": [
+        "filePath"
+      ],
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "errorsOnly": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_project_dependencies": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_project_modules": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "lint_files": {
+      "required": [
+        "files"
+      ],
+      "properties": {
+        "files": {
+          "type": "array"
+        },
+        "min_severity": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "create_new_file": {
+      "required": [
+        "pathInProject"
+      ],
+      "properties": {
+        "pathInProject": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "overwrite": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_all_open_file_paths": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_directory_tree": {
+      "required": [
+        "directoryPath"
+      ],
+      "properties": {
+        "directoryPath": {
+          "type": "string"
+        },
+        "maxDepth": {
+          "type": "integer"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "open_file_in_editor": {
+      "required": [
+        "filePath"
+      ],
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "reformat_file": {
+      "required": [
+        "files"
+      ],
+      "properties": {
+        "files": {
+          "type": "array"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "execute_tool": {
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "read_file": {
+      "required": [
+        "file_path"
+      ],
+      "properties": {
+        "file_path": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "apply_patch": {
+      "required": [],
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "search_file": {
+      "required": [
+        "q"
+      ],
+      "properties": {
+        "q": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array"
+        },
+        "includeExcluded": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "search_regex": {
+      "required": [
+        "q"
+      ],
+      "properties": {
+        "q": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "search_symbol": {
+      "required": [
+        "q"
+      ],
+      "properties": {
+        "q": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array"
+        },
+        "include_external": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "search_text": {
+      "required": [
+        "q"
+      ],
+      "properties": {
+        "q": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_symbol_info": {
+      "required": [
+        "filePath",
+        "line",
+        "column"
+      ],
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "column": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "rename_refactoring": {
+      "required": [
+        "pathInProject",
+        "symbolName",
+        "newName"
+      ],
+      "properties": {
+        "pathInProject": {
+          "type": "string"
+        },
+        "symbolName": {
+          "type": "string"
+        },
+        "newName": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_control_session": {
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "STEP_INTO",
+            "STEP_OVER",
+            "STEP_OUT",
+            "RESUME",
+            "PAUSE",
+            "STOP",
+            "WAIT_FOR_PAUSE",
+            "DRAIN_EVENTS"
+          ]
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "eventsLimit": {
+          "type": "integer"
+        },
+        "clearEventsAfterRead": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_evaluate_expression": {
+      "required": [
+        "expression"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "frameIndex": {
+          "type": "integer"
+        },
+        "expression": {
+          "type": "string"
+        },
+        "depth": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_get_debugger_status": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_get_frame_values": {
+      "required": [],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "frameIndex": {
+          "type": "integer"
+        },
+        "depth": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_get_stack": {
+      "required": [],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_get_threads": {
+      "required": [],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_get_value_by_path": {
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "frameIndex": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "array"
+        },
+        "depth": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_list_breakpoints": {
+      "required": [],
+      "properties": {
+        "filePath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_remove_breakpoint": {
+      "required": [],
+      "properties": {
+        "breakpointId": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "owner": {
+          "type": "string",
+          "enum": [
+            "user",
+            "agent"
+          ]
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_run_to_line": {
+      "required": [
+        "filePath",
+        "line"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_set_breakpoint": {
+      "required": [],
+      "properties": {
+        "breakpointId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "condition": {
+          "type": "string"
+        },
+        "logExpression": {
+          "type": "string"
+        },
+        "isLogMessage": {
+          "type": "boolean"
+        },
+        "isLogStack": {
+          "type": "boolean"
+        },
+        "temporary": {
+          "type": "boolean"
+        },
+        "suspendPolicy": {
+          "type": "string",
+          "enum": [
+            "ALL",
+            "THREAD",
+            "NONE"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "breakpointsMuted": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_set_variable": {
+      "required": [
+        "path",
+        "newValue"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "frameIndex": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "array"
+        },
+        "newValue": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "xdebug_start_debugger_session": {
+      "required": [],
+      "properties": {
+        "configurationName": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "graceWaitMs": {
+          "type": "integer"
+        },
+        "programArguments": {
+          "type": "string"
+        },
+        "workingDirectory": {
+          "type": "string"
+        },
+        "envs": {
+          "type": "object"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "execute_terminal_command": {
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "executeInShell": {
+          "type": "boolean"
+        },
+        "reuseExistingTerminalWindow": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "maxLinesCount": {
+          "type": "integer"
+        },
+        "truncateMode": {
+          "type": "string",
+          "enum": [
+            "START",
+            "MIDDLE",
+            "END",
+            "NONE"
+          ]
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "generate_inspection_kts_api": {
+      "required": [
+        "language"
+      ],
+      "properties": {
+        "language": {
+          "type": "string"
+        },
+        "wrapInTags": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "generate_inspection_kts_examples": {
+      "required": [],
+      "properties": {
+        "language": {
+          "type": "string"
+        },
+        "includeAdditionalExamples": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "generate_psi_tree": {
+      "required": [
+        "code",
+        "language"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "run_inspection_kts": {
+      "required": [
+        "inspectionKtsCode",
+        "contextPath"
+      ],
+      "properties": {
+        "inspectionKtsCode": {
+          "type": "string"
+        },
+        "contextPath": {
+          "type": "string"
+        },
+        "targetFileContent": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_repositories": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "git_status": {
+      "required": [],
+      "properties": {
+        "repositoryPathRelativeToProject": {
+          "type": "string"
+        },
+        "includeUntracked": {
+          "type": "boolean"
+        },
+        "includeIgnored": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "cancel_sql_query": {
+      "required": [
+        "sessionId"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "create_database_connection": {
+      "required": [
+        "name",
+        "dbms",
+        "url",
+        "needToCheckDs"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "dbms": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "needToCheckDs": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "edit_database_connection": {
+      "required": [
+        "connectionId",
+        "dbms",
+        "url",
+        "needToCheckDs"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "dbms": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "needToCheckDs": {
+          "type": "boolean"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "execute_sql_query": {
+      "required": [
+        "connectionId",
+        "databaseName",
+        "schemaName",
+        "queryText"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "databaseName": {
+          "type": "string"
+        },
+        "schemaName": {
+          "type": "string"
+        },
+        "queryText": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "fetch_query_result": {
+      "required": [
+        "resultSetId",
+        "offset"
+      ],
+      "properties": {
+        "resultSetId": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "get_database_object_description": {
+      "required": [
+        "connectionId",
+        "databaseName",
+        "schemaName",
+        "kind",
+        "objectName"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "databaseName": {
+          "type": "string"
+        },
+        "schemaName": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "objectName": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "introspect_schema": {
+      "required": [
+        "connectionId",
+        "databaseName",
+        "schemaName"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "databaseName": {
+          "type": "string"
+        },
+        "schemaName": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_database_connections": {
+      "required": [],
+      "properties": {
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_database_schemas": {
+      "required": [
+        "connectionId"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_recent_sql_queries": {
+      "required": [
+        "connectionId"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_schema_object_kinds": {
+      "required": [
+        "connectionId"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "list_schema_objects": {
+      "required": [
+        "connectionId",
+        "databaseName",
+        "schemaName"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "databaseName": {
+          "type": "string"
+        },
+        "schemaName": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "preview_table_data": {
+      "required": [
+        "connectionId",
+        "databaseName",
+        "schemaName",
+        "tableName"
+      ],
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "databaseName": {
+          "type": "string"
+        },
+        "schemaName": {
+          "type": "string"
+        },
+        "tableName": {
+          "type": "string"
+        },
+        "maxRowCount": {
+          "type": "integer"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    },
+    "test_database_connection": {
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projectPath": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
