@@ -9,7 +9,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits|mcp_agy-idea_agy-idea_idea_rename_symbol|mcp_agy-idea_idea_rename_symbol|idea_rename_symbol|call_mcp_tool",
         "hooks": [
           {
             "type": "command",

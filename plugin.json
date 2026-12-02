@@ -5,7 +5,7 @@
   "description": "Zero-click IntelliJ IDEA smart bridge for Antigravity: in-memory PSI diagnostics, Fernflower JAR/JDK decompilation, call hierarchy, safe rename refactoring, and auto-compile Stop guard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Inspect the class currently open in my IntelliJ IDEA editor and check for PSI errors",
+    "Check my modified Java files for IntelliJ PSI compilation errors using idea_diagnostics",
     "Find callers of this interface method across modules using IntelliJ call hierarchy",
     "Decompile this external Maven dependency class from its JAR and explain its implementation"
   ],

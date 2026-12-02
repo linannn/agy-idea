@@ -4,7 +4,18 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/src/mcp-bridge.mjs"
-      ]
+      ],
+      "tools": {
+        "idea_diagnostics": {
+          "eager": true
+        },
+        "idea_read_decompiled": {
+          "eager": true
+        },
+        "idea_search_symbol": {
+          "eager": true
+        }
+      }
     }
   }
 }

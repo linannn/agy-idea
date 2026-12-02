@@ -315,14 +315,18 @@ test('1. discovery: parses mcpServer.xml, prioritizes newest IntelliJIdea port, 
   }
 });
 
-test('2. tool-catalog: enforces blacklist, strips hijacking prompts, and toggles debugger group', () => {
+test('2. tool-catalog: enforces blacklist, strips hijacking prompts, sets 3 eager tools, and toggles debugger group', () => {
   const defaultTools = getExposedMcpTools({ AGY_IDEA_DEBUGGER: 'off' }, '/nonexistent');
-  assert.equal(defaultTools.length, 12);
+  assert.equal(defaultTools.length, 8);
 
   const exposedNames = new Set(defaultTools.map((t) => t.name));
   assert.ok(exposedNames.has('idea_diagnostics'));
   assert.ok(exposedNames.has('idea_read_decompiled'));
+  assert.ok(exposedNames.has('idea_search_symbol'));
   assert.ok(!exposedNames.has('read_file'), 'Must not collide with native read_file');
+  for (const dropped of ['idea_reformat', 'idea_run_configurations', 'idea_open_editors', 'idea_project_structure']) {
+    assert.ok(!exposedNames.has(dropped), `Dropped low-frequency tool ${dropped} must not be exposed`);
+  }
 
   for (const blocked of BLOCKED_UPSTREAM_TOOLS) {
     assert.ok(!exposedNames.has(blocked), `Blocked tool ${blocked} must never be exposed`);
@@ -333,10 +337,19 @@ test('2. tool-catalog: enforces blacklist, strips hijacking prompts, and toggles
   const serializedSchema = JSON.stringify(defaultTools);
   assert.ok(!serializedSchema.includes('You MUST prefer'));
   assert.ok(!serializedSchema.includes('You have to use'));
-  assert.ok(serializedSchema.length < 10_000, `Schema should stay compact (actual=${serializedSchema.length} chars)`);
+  assert.ok(serializedSchema.length < 8_000, `Schema should stay compact (actual=${serializedSchema.length} chars)`);
+
+  // Verify mcp_config.json marks exactly the 3 high-frequency tools as eager
+  const mcpConfig = JSON.parse(readFileSync(join(REPO_ROOT, 'mcp_config.json'), 'utf-8'));
+  const configuredTools = mcpConfig?.mcpServers?.['agy-idea']?.tools || {};
+  const eagerNames = Object.entries(configuredTools)
+    .filter(([, cfg]) => cfg?.eager === true)
+    .map(([name]) => name)
+    .sort();
+  assert.deepEqual(eagerNames, ['idea_diagnostics', 'idea_read_decompiled', 'idea_search_symbol']);
 
   const withDebugger = getExposedMcpTools({ AGY_IDEA_DEBUGGER: '1' }, '/nonexistent');
-  assert.equal(withDebugger.length, 18);
+  assert.equal(withDebugger.length, 14);
   assert.ok(withDebugger.some((t) => t.name === 'idea_debug_breakpoint'));
 });
 
@@ -412,12 +425,19 @@ test('4. mcp-bridge: multi-project OpenProjects self-healing, path relativizatio
     assert.ok(!decompRes.isError);
     assert.equal(mock.recordedCalls.at(-1).args.file_path, jarPath);
 
-    // Multi-step composite tool: idea_open_editors with filePath triggers open_file_in_editor + get_all_open_file_paths
-    const editorsRes = await router.callCuratedTool('idea_open_editors', {
-      filePath: orderFile,
+    // Multi-step composite tool: idea_debug_stack merges xdebug_get_stack + xdebug_get_frame_values
+    const debugRouter = new IdeaBridgeRouter({
+      env: { AGY_IDEA_MCP_URL: mock.url, PLUGIN_DATA: join(tmp, 'data'), AGY_IDEA_DEBUGGER: '1' },
     });
-    assert.ok(!editorsRes.isError);
-    assert.match(editorsRes.content[0].text, /activeFilePath/);
+    const stackRes = await debugRouter.callCuratedTool('idea_debug_stack', {
+      sessionId: 's1',
+      projectPath: serviceA,
+    });
+    assert.ok(!stackRes.isError);
+    assert.equal(stackRes.content.length, 2);
+    assert.match(stackRes.content[0].text, /\[xdebug_get_stack\]/);
+    assert.match(stackRes.content[1].text, /\[xdebug_get_frame_values\]/);
+    await debugRouter.close();
 
     await router.close();
 
@@ -426,7 +446,7 @@ test('4. mcp-bridge: multi-project OpenProjects self-healing, path relativizatio
       env: { AGY_IDEA_PORTS: '65498', PLUGIN_DATA: join(tmp, 'data') },
       probeTimeoutMs: 120,
     });
-    const offlineRes = await offlineRouter.callCuratedTool('idea_open_editors', {});
+    const offlineRes = await offlineRouter.callCuratedTool('idea_search_symbol', { q: 'Order' });
     assert.equal(offlineRes.isError, true);
     assert.match(offlineRes.content[0].text, /not reachable/);
   } finally {
@@ -501,14 +521,14 @@ test('5. stdio protocol: handles both NDJSON and Content-Length framing + upstre
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
     const listReply = await waitForId(2);
-    assert.equal(listReply.result.tools.length, 12);
+    assert.equal(listReply.result.tools.length, 8);
 
     child.stdin.write(
       `${JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'idea_open_editors', arguments: {} },
+        params: { name: 'idea_search_symbol', arguments: { q: 'App' } },
       })}\n`,
     );
     const callReply = await waitForId(3);
@@ -843,12 +863,8 @@ test('9. real IDEA 2026.2.1 contract: every mapped upstream tool and generated a
     idea_search_symbol: { q: 'OrderService', paths: [fakeSrcDir], include_external: true, limit: 10 },
     idea_call_hierarchy: { symbolFqn: 'com.demo.A.foo', analysisKind: 'INCOMING_CALLS', depth: 2 },
     idea_rename_symbol: { pathInProject: fakeJava, symbolName: 'oldName', newName: 'newName' },
-    idea_reformat: { files: [fakeJava] },
-    idea_run_configurations: { filePath: fakeJava },
     idea_execute_run: { filePath: fakeJava, line: 12, timeout: 20000, waitForExit: true },
     idea_build_project: { rebuild: false, filesToRebuild: [fakeJava], timeout: 30000 },
-    idea_open_editors: { filePath: fakeJava },
-    idea_project_structure: { includeDependencies: true },
     idea_debug_start: { filePath: fakeJava, line: 12, timeout: 10000 },
     idea_debug_breakpoint: { op: 'set', filePath: fakeJava, line: 12, suspendPolicy: 'ALL' },
     idea_debug_control: { sessionId: 's1', action: 'STEP_OVER', timeout: 5000 },
@@ -883,4 +899,244 @@ test('9. real IDEA 2026.2.1 contract: every mapped upstream tool and generated a
   const decompDef = CORE_TOOL_DEFINITIONS.find((d) => d.name === 'idea_read_decompiled');
   const decompStep = decompDef.buildSteps({ file_path: 'jrt:///jdk!/A.class', offset: 0 }, '/repo')[0];
   assert.equal(decompStep.args.offset, 1);
+});
+
+test('10. hook-runner: tracks agy-fast apply_edits (eager/lazy/dryRun/bestEffort) and idea_rename_symbol', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-fast-hook-'));
+  const dataDir = join(tmp, 'plugin-data');
+  const projDir = join(tmp, 'java-svc');
+  const aJava = join(projDir, 'src', 'A.java');
+  const bKt = join(projDir, 'src', 'B.kt');
+  const readmeMd = join(projDir, 'README.md');
+  mkdirSync(dirname(aJava), { recursive: true });
+  writeFileSync(join(projDir, 'pom.xml'), '<project/>');
+  writeFileSync(aJava, 'public class A { bad(); }');
+  writeFileSync(bKt, 'class B { fun f() = missing() }');
+  writeFileSync(readmeMd, '# docs');
+
+  const mock = await startMockIdeaServer({
+    openProjects: [projDir],
+    lintProblemsByRelPath: {
+      'src/A.java': [{ severity: 'ERROR', description: 'Cannot resolve bad()', line: 1, column: 18 }],
+      'src/B.kt': [{ severity: 'ERROR', description: 'Unresolved reference: missing', line: 1, column: 21 }],
+    },
+  });
+  const env = { AGY_IDEA_MCP_URL: mock.url, PLUGIN_DATA: dataDir };
+
+  try {
+    // A. Eager mcp_agy-fast_fast_apply_edits with dryRun: true is skipped (0 IDEA calls)
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-1',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: { dryRun: true, cwd: projDir, edits: [{ path: 'src/A.java', hunks: [] }] },
+        },
+      },
+      { env },
+    );
+    const dryRunStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-1', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(dryRunStop.decision, 'stop');
+    assert.equal(mock.recordedCalls.length, 0);
+
+    // B. Unrelated call_mcp_tool is ignored with zero IDEA calls
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-1',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'claude-mem-search', ToolName: 'search', Arguments: { query: 'A.java' } },
+        },
+      },
+      { env },
+    );
+    const unrelatedStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-1', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(unrelatedStop.decision, 'stop');
+    assert.equal(mock.recordedCalls.length, 0);
+
+    // C. Eager mcp_agy-fast_fast_apply_edits tracks JVM files via args.cwd and ignores README.md
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-2',
+        workspacePaths: [tmp],
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: {
+            cwd: projDir,
+            edits: [
+              { path: 'src/A.java', hunks: [] },
+              { path: 'src/B.kt', hunks: [] },
+              { path: 'README.md', hunks: [] },
+            ],
+          },
+        },
+      },
+      { env },
+    );
+    const eagerStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-2', workspacePaths: [tmp], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(eagerStop.decision, 'continue');
+    assert.match(eagerStop.reason, /src\/A\.java:1:18/);
+    assert.match(eagerStop.reason, /src\/B\.kt:1:21/);
+
+    // D. Lazy call_mcp_tool -> agy-fast_fast apply_edits with JSON-stringified Arguments and edits
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-3',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'agy-fast_fast',
+            ToolName: 'apply_edits',
+            Arguments: JSON.stringify({
+              edits: JSON.stringify([{ path: 'src/A.java', hunks: [] }]),
+            }),
+          },
+        },
+      },
+      { env },
+    );
+    const lazyStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-3', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(lazyStop.decision, 'continue');
+    assert.match(lazyStop.reason, /src\/A\.java:1:18/);
+
+    // E. Atomic apply_edits error is skipped; bestEffort: true with error still checks existing JVM files
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-4',
+        workspacePaths: [projDir],
+        error: 'Target not found',
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: { cwd: projDir, edits: [{ path: 'src/A.java', hunks: [] }] },
+        },
+      },
+      { env },
+    );
+    const atomicErrStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-4', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(atomicErrStop.decision, 'stop');
+
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-4',
+        workspacePaths: [projDir],
+        error: '1 of 2 files failed',
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: { cwd: projDir, bestEffort: true, edits: [{ path: 'src/A.java', hunks: [] }, { path: 'src/Missing.java', hunks: [] }] },
+        },
+      },
+      { env },
+    );
+    const bestEffortStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-4', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(bestEffortStop.decision, 'continue');
+    assert.match(bestEffortStop.reason, /src\/A\.java:1:18/);
+
+    // E2. verify/bestEffort error explicitly reporting "0 files modified" is skipped
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-4b',
+        workspacePaths: [projDir],
+        error: 'Validation failed (0 files modified): verify must be a command string',
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: { cwd: projDir, bestEffort: true, verify: 'npm test', edits: [{ path: 'src/A.java', hunks: [] }] },
+        },
+      },
+      { env },
+    );
+    const zeroWriteStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-4b', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(zeroWriteStop.decision, 'stop');
+
+    // F. idea_rename_symbol via lazy call_mcp_tool records renamed JVM file (and class rename target + parent root fallback)
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-5',
+        workspacePaths: [join(projDir, 'src')],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'agy-idea_agy-idea',
+            ToolName: 'idea_rename_symbol',
+            Arguments: { pathInProject: 'src/B.kt', symbolName: 'f', newName: 'g' },
+          },
+        },
+      },
+      { env },
+    );
+    const renameStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-5', workspacePaths: [join(projDir, 'src')], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(renameStop.decision, 'continue');
+    assert.match(renameStop.reason, /src\/B\.kt:1:21/);
+
+    // G. Class rename (Foo.java -> Bar.java) tracks newly renamed sibling file even when old path no longer exists
+    const barJava = join(projDir, 'src', 'Bar.java');
+    writeFileSync(barJava, 'public class Bar { err(); }');
+    mock.setLintProblems({
+      'src/Bar.java': [{ severity: 'ERROR', description: 'Cannot resolve err()', line: 1, column: 20 }],
+    });
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-6',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'idea_rename_symbol',
+          args: { pathInProject: pathToFileURL(join(projDir, 'src', 'Foo.java')).href, symbolName: 'Foo', newName: 'Bar' },
+        },
+      },
+      { env },
+    );
+    const classRenameStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-6', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(classRenameStop.decision, 'continue');
+    assert.match(classRenameStop.reason, /src\/Bar\.java:1:20/);
+  } finally {
+    await mock.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

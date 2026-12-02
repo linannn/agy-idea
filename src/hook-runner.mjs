@@ -11,7 +11,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalizePath, inferProjectRootFromPath, resolveDataDir } from './discovery.mjs';
 import { IdeaBridgeRouter } from './mcp-bridge.mjs';
@@ -24,6 +25,14 @@ const EDIT_TOOL_NAMES = new Set([
   'replace_file_content',
   'multi_replace_file_content',
 ]);
+const AGY_FAST_APPLY_EDITS_TOOL = 'mcp_agy-fast_fast_apply_edits';
+const AGY_FAST_SERVERS = new Set(['agy-fast_fast', 'fast']);
+const IDEA_RENAME_TOOLS = new Set([
+  'idea_rename_symbol',
+  'mcp_agy-idea_idea_rename_symbol',
+  'mcp_agy-idea_agy-idea_idea_rename_symbol',
+]);
+const AGY_IDEA_SERVERS = new Set(['agy-idea', 'agy-idea_agy-idea']);
 const STALE_STATE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPORTED_ERRORS = 15;
 const MAX_REASON_CHARS = 2400;
@@ -53,6 +62,33 @@ export function safeConversationKey(conversationId) {
   return `${prefix || 'conv'}_${hash}`;
 }
 
+function parseMaybeJson(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isTruthyFlag(val) {
+  return val === true || val === 'true' || val === 1 || val === '1';
+}
+
+function expandHomePath(p) {
+  const s = String(p || '').trim();
+  if (!s) return '';
+  if (s === '~') return homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) return join(homedir(), s.slice(2));
+  return s;
+}
+
 function extractEditedFilePath(args = {}) {
   if (!args || typeof args !== 'object') return '';
   const candidate =
@@ -72,24 +108,132 @@ export function isJvmSourceFile(filePath) {
   return JVM_SOURCE_EXTENSIONS.has(ext);
 }
 
-function resolveEditedAbsolutePath(rawPath, payload) {
-  if (isAbsolute(rawPath)) {
-    return canonicalizePath(rawPath);
+function resolveExplicitBaseDir(rawBase, payload) {
+  const expanded = expandHomePath(rawBase);
+  if (!expanded || expanded.includes('\0')) return '';
+  if (expanded.startsWith('file://')) return canonicalizePath(expanded);
+  if (isAbsolute(expanded)) return resolve(expanded);
+  const fallback =
+    (Array.isArray(payload?.workspacePaths) && payload.workspacePaths.find((p) => typeof p === 'string' && p.trim()))
+    || (typeof payload?.cwd === 'string' ? payload.cwd.trim() : '')
+    || process.cwd();
+  return resolve(fallback, expanded);
+}
+
+function resolveEditedAbsolutePath(rawPath, payload, { explicitBase = '', preferWorkspace = false } = {}) {
+  const expanded = expandHomePath(rawPath);
+  if (!expanded || expanded.includes('\0')) return '';
+  if (expanded.startsWith('file://') || isAbsolute(expanded)) {
+    return canonicalizePath(expanded);
   }
-  const baseCandidates = [
-    typeof payload?.cwd === 'string' ? payload.cwd.trim() : '',
-    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
-    process.cwd(),
-  ].filter(Boolean);
+  if (explicitBase) {
+    return canonicalizePath(resolve(explicitBase, expanded));
+  }
+  const wsList = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd.trim() : '';
+  const primaryBases = (preferWorkspace
+    ? [...wsList, cwd, process.cwd()]
+    : [cwd, ...wsList, process.cwd()]
+  ).filter(Boolean);
+  const inferredBases = primaryBases.map((b) => inferProjectRootFromPath(b)).filter(Boolean);
+  const baseCandidates = [...new Set([...primaryBases, ...inferredBases])];
 
   for (const base of baseCandidates) {
-    const candidate = resolve(base, rawPath);
+    const candidate = resolve(base, expanded);
     if (existsSync(candidate)) {
       return canonicalizePath(candidate);
     }
   }
   const fallbackBase = baseCandidates[0] || process.cwd();
-  return canonicalizePath(resolve(fallbackBase, rawPath));
+  return canonicalizePath(resolve(fallbackBase, expanded));
+}
+
+function resolveHookEditAction(rawToolName, rawArgs) {
+  const toolName = String(rawToolName || '').trim();
+  const argsObj = isPlainObject(rawArgs) ? rawArgs : {};
+
+  if (!toolName || EDIT_TOOL_NAMES.has(toolName)) {
+    return { kind: 'single', args: argsObj };
+  }
+  if (toolName === AGY_FAST_APPLY_EDITS_TOOL) {
+    return { kind: 'apply_edits', args: argsObj };
+  }
+  if (IDEA_RENAME_TOOLS.has(toolName)) {
+    return { kind: 'idea_rename', args: argsObj };
+  }
+  if (toolName === 'call_mcp_tool') {
+    const server = String(argsObj.ServerName || '').trim();
+    const mcpTool = String(argsObj.ToolName || '').trim();
+    const inner = parseMaybeJson(argsObj.Arguments);
+    const innerObj = isPlainObject(inner) ? inner : {};
+    if (AGY_FAST_SERVERS.has(server) && mcpTool === 'apply_edits') {
+      return { kind: 'apply_edits', args: innerObj };
+    }
+    if ((AGY_IDEA_SERVERS.has(server) || !server) && mcpTool === 'idea_rename_symbol') {
+      return { kind: 'idea_rename', args: innerObj };
+    }
+  }
+  return null;
+}
+
+function extractPostToolJvmPaths(action, payload) {
+  if (action.kind === 'single') {
+    const rawPath = extractEditedFilePath(action.args);
+    if (!rawPath || rawPath.includes('\0') || !isJvmSourceFile(rawPath)) {
+      return [];
+    }
+    const resolved = resolveEditedAbsolutePath(rawPath, payload);
+    return resolved ? [resolved] : [];
+  }
+
+  if (action.kind === 'idea_rename') {
+    const rawPath = String(
+      action.args?.pathInProject ?? action.args?.filePath ?? action.args?.path ?? '',
+    ).trim();
+    if (!rawPath || rawPath.includes('\0') || !isJvmSourceFile(rawPath)) {
+      return [];
+    }
+    const explicitBase = resolveExplicitBaseDir(action.args?.projectPath, payload);
+    const resolved = resolveEditedAbsolutePath(rawPath, payload, { explicitBase, preferWorkspace: true });
+    if (!resolved) return [];
+    const out = [resolved];
+    const symbolName = String(action.args?.symbolName || '').trim();
+    const newName = String(action.args?.newName || '').trim();
+    const ext = extname(resolved);
+    if (
+      symbolName
+      && newName
+      && newName !== symbolName
+      && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)
+      && basename(resolved, ext) === symbolName
+    ) {
+      out.push(join(dirname(resolved), `${newName}${ext}`));
+    }
+    return out;
+  }
+
+  if (action.kind === 'apply_edits') {
+    const rawEdits = parseMaybeJson(action.args?.edits);
+    if (!Array.isArray(rawEdits) || rawEdits.length === 0) {
+      return [];
+    }
+    const explicitBase = resolveExplicitBaseDir(action.args?.cwd, payload);
+    const seen = new Set();
+    const out = [];
+    for (const item of rawEdits) {
+      if (!isPlainObject(item)) continue;
+      const rawPath = String(item.path ?? item.Path ?? item.file_path ?? '').trim();
+      if (!rawPath || rawPath.includes('\0') || !isJvmSourceFile(rawPath)) continue;
+      const resolved = resolveEditedAbsolutePath(rawPath, payload, { explicitBase, preferWorkspace: true });
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+    }
+    return out;
+  }
+
+  return [];
 }
 
 function recordActiveWorkspace(dataDir, payload) {
@@ -273,30 +417,42 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
   }
 
   if (eventName === 'PostToolUse') {
-    recordActiveWorkspace(dataDir, payload);
-    if (payload?.error) {
+    const action = resolveHookEditAction(payload?.toolCall?.name, payload?.toolCall?.args);
+    if (!action) {
       return {};
     }
-    const toolName = String(payload?.toolCall?.name || '').trim();
-    if (toolName && !EDIT_TOOL_NAMES.has(toolName)) {
-      return {};
-    }
-    const rawPath = extractEditedFilePath(payload?.toolCall?.args);
-    if (!rawPath || rawPath.includes('\0') || !isJvmSourceFile(rawPath)) {
+    if (action.kind === 'apply_edits' && isTruthyFlag(action.args?.dryRun)) {
       return {};
     }
 
-    const resolvedAbs = resolveEditedAbsolutePath(rawPath, payload);
-    if (!resolvedAbs) return {};
+    recordActiveWorkspace(dataDir, payload);
+
+    if (payload?.error) {
+      const errText = String(payload.error);
+      const allowPartialWrite =
+        action.kind === 'apply_edits'
+        && !/\b0 files modified\b/i.test(errText)
+        && (isTruthyFlag(action.args?.bestEffort) || Boolean(String(action.args?.verify || '').trim()));
+      if (!allowPartialWrite) {
+        return {};
+      }
+    }
+
+    const editedPaths = extractPostToolJvmPaths(action, payload);
+    if (editedPaths.length === 0) {
+      return {};
+    }
 
     mkdirSync(dirtyDir, { recursive: true, mode: 0o700 });
-    const record = {
-      path: resolvedAbs,
-      workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
-      ts: Date.now(),
-    };
+    const wsPaths = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
+    const now = Date.now();
+    const lines = editedPaths.map((p) => JSON.stringify({
+      path: p,
+      workspacePaths: wsPaths,
+      ts: now,
+    }));
     // Append-only JSONL guarantees zero lost updates across concurrent PostToolUse hook invocations
-    appendFileSync(dirtyLogFile, `${JSON.stringify(record)}\n`, { encoding: 'utf-8', mode: 0o600 });
+    appendFileSync(dirtyLogFile, `${lines.join('\n')}\n`, { encoding: 'utf-8', mode: 0o600 });
     maybePruneStaleFiles(dirtyDir);
     return {};
   }

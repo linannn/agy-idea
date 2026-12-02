@@ -309,7 +309,7 @@ export class IdeaBridgeRouter {
       return outcome.stepResults[0].res;
     }
 
-    // Merge multi-step tool results cleanly (e.g., idea_open_editors with open_file_in_editor, or idea_project_structure)
+    // Merge multi-step tool results cleanly (e.g., idea_debug_stack)
     const combinedContent = [];
     for (const { tool, res } of outcome.stepResults) {
       if (Array.isArray(res?.content)) {

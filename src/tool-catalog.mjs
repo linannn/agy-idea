@@ -337,68 +337,6 @@ export const CORE_TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'idea_reformat',
-    upstreamTool: 'reformat_file',
-    description:
-      'Format specified files according to the project Code Style / `.editorconfig` in IntelliJ IDEA.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        files: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'File paths (absolute or project-relative) to reformat.',
-        },
-        projectPath: PROJECT_PATH_PROP,
-      },
-      required: ['files'],
-    },
-    extractPathHints(args) {
-      return Array.isArray(args?.files) ? args.files : [];
-    },
-    buildSteps(args, projectRoot) {
-      return [
-        {
-          tool: 'reformat_file',
-          args: {
-            files: normalizePathArray(projectRoot, args?.files) || [],
-          },
-        },
-      ];
-    },
-  },
-  {
-    name: 'idea_run_configurations',
-    upstreamTool: 'get_run_configurations',
-    description:
-      'List shared/saved Run Configurations in IntelliJ, or pass `filePath` to discover runnable gutter entry lines (e.g. individual JUnit `@Test` methods or `main` methods) in a file.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        filePath: {
-          type: 'string',
-          description: 'Optional file path to inspect runnable test/main entry lines.',
-        },
-        projectPath: PROJECT_PATH_PROP,
-      },
-    },
-    extractPathHints(args) {
-      return typeof args?.filePath === 'string' ? [args.filePath] : [];
-    },
-    buildSteps(args, projectRoot) {
-      return [
-        {
-          tool: 'get_run_configurations',
-          args: cleanUndefined({
-            filePath: typeof args?.filePath === 'string' && args.filePath.trim()
-              ? toProjectRelativePath(projectRoot, args.filePath)
-              : undefined,
-          }),
-        },
-      ];
-    },
-  },
-  {
     name: 'idea_execute_run',
     upstreamTool: 'execute_run_configuration',
     description:
@@ -508,67 +446,6 @@ export const CORE_TOOL_DEFINITIONS = [
           }),
         },
       ];
-    },
-  },
-  {
-    name: 'idea_open_editors',
-    upstreamTool: 'get_all_open_file_paths',
-    description:
-      'Get the currently active editor file and all open editor tabs in IntelliJ IDEA (optionally pass `filePath` to focus/open a file in IDEA first).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        filePath: {
-          type: 'string',
-          description: 'Optional file path to open/focus in IntelliJ editor before listing open tabs.',
-        },
-        projectPath: PROJECT_PATH_PROP,
-      },
-    },
-    extractPathHints(args) {
-      return typeof args?.filePath === 'string' ? [args.filePath] : [];
-    },
-    buildSteps(args, projectRoot) {
-      const steps = [];
-      if (typeof args?.filePath === 'string' && args.filePath.trim()) {
-        steps.push({
-          tool: 'open_file_in_editor',
-          args: {
-            filePath: toProjectRelativePath(projectRoot, args.filePath),
-          },
-        });
-      }
-      steps.push({
-        tool: 'get_all_open_file_paths',
-        args: {},
-      });
-      return steps;
-    },
-  },
-  {
-    name: 'idea_project_structure',
-    upstreamTool: 'get_project_modules',
-    description:
-      'Query IntelliJ project modules (and optionally resolved Maven/Gradle module dependencies when `includeDependencies: true`).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        includeDependencies: {
-          type: 'boolean',
-          description: 'Also fetch resolved project dependencies list (default: false).',
-        },
-        projectPath: PROJECT_PATH_PROP,
-      },
-    },
-    extractPathHints() {
-      return [];
-    },
-    buildSteps(args) {
-      const steps = [{ tool: 'get_project_modules', args: {} }];
-      if (args?.includeDependencies === true) {
-        steps.push({ tool: 'get_project_dependencies', args: {} });
-      }
-      return steps;
     },
   },
 ];
