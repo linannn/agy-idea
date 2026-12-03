@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -14,7 +14,9 @@ import {
   getCandidateStreamUrls,
   inferProjectRootFromPath,
   isVirtualIdePath,
+  loadActiveWorkspaceHints,
   matchOpenProjectRoot,
+  matchOpenProjectRoots,
   parseMcpServerXml,
   toProjectRelativePath,
 } from '../src/discovery.mjs';
@@ -27,6 +29,7 @@ import {
   CORE_TOOL_DEFINITIONS,
   DEBUGGER_CORE_TOOL_DEFINITIONS,
   getExposedMcpTools,
+  sliceIdeaNumberedReadResult,
 } from '../src/tool-catalog.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +40,10 @@ const REPO_ROOT = dirname(__dirname);
  * Supports session IDs, SSE or JSON responses, session expiration (404), and multi-project routing.
  */
 async function startMockIdeaServer(options = {}) {
-  const openProjects = (options.openProjects || []).map((p) => canonicalizePath(p));
+  const preserveRaw = Boolean(options.preserveRawOpenProjects);
+  let openProjects = preserveRaw
+    ? [...(options.openProjects || [])]
+    : (options.openProjects || []).map((p) => canonicalizePath(p));
   const useSse = Boolean(options.useSse);
   let sessionCounter = 1;
   const validSessions = new Set();
@@ -123,8 +129,12 @@ async function startMockIdeaServer(options = {}) {
         // Simulate IDEA's exact McpProjectLocationInputs + McpCallInfoKt.noSuitableProjectError
         let resolvedProject = '';
         if (callArgs.projectPath) {
-          const canonArg = canonicalizePath(callArgs.projectPath);
-          resolvedProject = openProjects.find((p) => p === canonArg) || '';
+          if (preserveRaw) {
+            resolvedProject = openProjects.find((p) => p === callArgs.projectPath) || '';
+          } else {
+            const canonArg = canonicalizePath(callArgs.projectPath);
+            resolvedProject = openProjects.find((p) => p === canonArg) || '';
+          }
         } else if (openProjects.length === 1) {
           resolvedProject = openProjects[0];
         }
@@ -174,6 +184,15 @@ async function startMockIdeaServer(options = {}) {
         }
 
         if (name === 'read_file') {
+          if (typeof options.readFileHandler === 'function') {
+            const customRes = options.readFileHandler(callArgs, resolvedProject);
+            if (customRes?.rpcError) {
+              sendReply(res, sid, { jsonrpc: '2.0', id: body.id, error: customRes.rpcError });
+              return;
+            }
+            sendReply(res, sid, { jsonrpc: '2.0', id: body.id, result: customRes });
+            return;
+          }
           sendReply(res, sid, {
             jsonrpc: '2.0',
             id: body.id,
@@ -186,6 +205,12 @@ async function startMockIdeaServer(options = {}) {
               ],
             },
           });
+          return;
+        }
+
+        if (name === 'search_symbol' && typeof options.searchSymbolHandler === 'function') {
+          const customRes = options.searchSymbolHandler(callArgs, resolvedProject);
+          sendReply(res, sid, { jsonrpc: '2.0', id: body.id, result: customRes });
           return;
         }
 
@@ -250,6 +275,10 @@ async function startMockIdeaServer(options = {}) {
     port,
     url: `http://127.0.0.1:${port}/stream`,
     recordedCalls,
+    getSessionCount: () => sessionCounter - 1,
+    setOpenProjects(list) {
+      openProjects = preserveRaw ? [...list] : list.map((p) => canonicalizePath(p));
+    },
     invalidateAllSessions() {
       validSessions.clear();
     },
@@ -315,11 +344,12 @@ test('1. discovery: parses mcpServer.xml, prioritizes newest IntelliJIdea port, 
   }
 });
 
-test('2. tool-catalog: enforces blacklist, strips hijacking prompts, sets 3 eager tools, and toggles debugger group', () => {
+test('2. tool-catalog: enforces blacklist, strips hijacking prompts, sets 4 eager tools, and toggles debugger group', () => {
   const defaultTools = getExposedMcpTools({ AGY_IDEA_DEBUGGER: 'off' }, '/nonexistent');
   assert.equal(defaultTools.length, 8);
 
   const exposedNames = new Set(defaultTools.map((t) => t.name));
+  assert.ok(exposedNames.has('idea_call_hierarchy'));
   assert.ok(exposedNames.has('idea_diagnostics'));
   assert.ok(exposedNames.has('idea_read_decompiled'));
   assert.ok(exposedNames.has('idea_search_symbol'));
@@ -337,16 +367,16 @@ test('2. tool-catalog: enforces blacklist, strips hijacking prompts, sets 3 eage
   const serializedSchema = JSON.stringify(defaultTools);
   assert.ok(!serializedSchema.includes('You MUST prefer'));
   assert.ok(!serializedSchema.includes('You have to use'));
-  assert.ok(serializedSchema.length < 8_000, `Schema should stay compact (actual=${serializedSchema.length} chars)`);
+  assert.ok(serializedSchema.length < 8_500, `Schema should stay compact (actual=${serializedSchema.length} chars)`);
 
-  // Verify mcp_config.json marks exactly the 3 high-frequency tools as eager
+  // Verify mcp_config.json marks exactly the 4 high-frequency tools as eager
   const mcpConfig = JSON.parse(readFileSync(join(REPO_ROOT, 'mcp_config.json'), 'utf-8'));
   const configuredTools = mcpConfig?.mcpServers?.['agy-idea']?.tools || {};
   const eagerNames = Object.entries(configuredTools)
     .filter(([, cfg]) => cfg?.eager === true)
     .map(([name]) => name)
     .sort();
-  assert.deepEqual(eagerNames, ['idea_diagnostics', 'idea_read_decompiled', 'idea_search_symbol']);
+  assert.deepEqual(eagerNames, ['idea_call_hierarchy', 'idea_diagnostics', 'idea_read_decompiled', 'idea_search_symbol']);
 
   const withDebugger = getExposedMcpTools({ AGY_IDEA_DEBUGGER: '1' }, '/nonexistent');
   assert.equal(withDebugger.length, 14);
@@ -1137,6 +1167,528 @@ test('10. hook-runner: tracks agy-fast apply_edits (eager/lazy/dryRun/bestEffort
     assert.match(classRenameStop.reason, /src\/Bar\.java:1:20/);
   } finally {
     await mock.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('11. multi-session workspace isolation: ignores non-JVM repos, detects concurrent JVM ambiguity, and clarifies errors', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-multi-ws-'));
+  const dataDir = join(tmp, 'plugin-data');
+  const svcA = join(tmp, 'kwai-production');
+  const svcB = join(tmp, 'kwai-lever');
+  const svcC = join(tmp, 'unopened-java-svc');
+  const pyRepo = join(tmp, 'oversea-video-recreate');
+
+  for (const dir of [svcA, svcB, svcC]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pom.xml'), '<project/>');
+  }
+  mkdirSync(pyRepo, { recursive: true });
+  writeFileSync(join(pyRepo, 'app.py'), 'print("hi")\n');
+
+  // Seed legacy active-workspace.json with polluted non-JVM repo to verify it is ignored
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(
+    join(dataDir, 'active-workspace.json'),
+    JSON.stringify({ workspacePaths: [pyRepo], cwd: pyRepo, updatedAt: Date.now() }),
+  );
+
+  const mock = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+  const env = { AGY_IDEA_MCP_URL: mock.url, PLUGIN_DATA: dataDir };
+
+  try {
+    // A. No JVM session recorded + polluted legacy non-JVM active-workspace.json -> clear "could not auto-determine" error
+    assert.deepEqual(loadActiveWorkspaceHints(dataDir).allRoots, []);
+    const router0 = new IdeaBridgeRouter({ env });
+    const noHintRes = await router0.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
+    assert.equal(noHintRes.isError, true);
+    assert.match(noHintRes.content[0].text, /Could not auto-determine target IntelliJ IDEA project/);
+    assert.match(noHintRes.content[0].text, /kwai-production/);
+    assert.match(noHintRes.content[0].text, /kwai-lever/);
+    await router0.close();
+
+    // B. Session 1 starts in JVM repo svcA; concurrent Session 2 edits Python repo pyRepo -> pyRepo must NOT pollute svcA
+    await runHookEvent('SessionStart', { conversationId: 'conv-jvm-a', workspacePaths: [svcA], cwd: svcA }, { env });
+    await runHookEvent('SessionStart', { conversationId: 'conv-py', workspacePaths: [pyRepo], cwd: pyRepo }, { env });
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-py',
+        workspacePaths: [pyRepo],
+        cwd: pyRepo,
+        toolCall: { name: 'write_file', args: { Path: join(pyRepo, 'app.py') } },
+      },
+      { env },
+    );
+    assert.deepEqual(loadActiveWorkspaceHints(dataDir).allRoots, [canonicalizePath(svcA)]);
+
+    const router1 = new IdeaBridgeRouter({ env });
+    const singleJvmRes = await router1.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
+    assert.ok(!singleJvmRes.isError, 'Non-JVM concurrent session must not break active JVM fallback');
+    assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+    await router1.close();
+
+    // C. Unopened JVM repo svcC starts concurrently -> only svcA matches openProjects [svcA, svcB], so self-healing picks svcA unambiguously
+    await runHookEvent('SessionStart', { conversationId: 'conv-jvm-c', workspacePaths: [svcC], cwd: svcC }, { env });
+    assert.equal(matchOpenProjectRoots([svcA, svcB], [svcA, svcC]).length, 1);
+    const router2 = new IdeaBridgeRouter({ env });
+    const healUniqueRes = await router2.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
+    assert.ok(!healUniqueRes.isError, 'Unopened concurrent JVM repo should still allow unique match to svcA');
+    assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+    await router2.close();
+
+    // D. Second OPEN JVM repo svcB also becomes active -> both svcA and svcB match openProjects -> MUST NOT guess silently!
+    await runHookEvent('SessionStart', { conversationId: 'conv-jvm-b', workspacePaths: [svcB], cwd: svcB }, { env });
+    assert.equal(matchOpenProjectRoots([svcA, svcB], [svcA, svcB]).length, 2);
+    const router3 = new IdeaBridgeRouter({ env });
+    const ambiguousRes = await router3.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
+    assert.equal(ambiguousRes.isError, true);
+    assert.match(ambiguousRes.content[0].text, /Multiple active workspaces match open IntelliJ IDEA projects/);
+    assert.match(ambiguousRes.content[0].text, /kwai-production/);
+    assert.match(ambiguousRes.content[0].text, /kwai-lever/);
+
+    // Explicit projectPath immediately resolves ambiguity without affecting other sessions
+    const explicitRes = await router3.callCuratedTool('idea_search_symbol', { q: 'EntryConfig', projectPath: svcB });
+    assert.ok(!explicitRes.isError);
+    assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcB));
+
+    // Explicit unopened projectPath reports exact resolved candidate from projectPath
+    const unopenedExplicit = await router3.callCuratedTool('idea_search_symbol', { q: 'EntryConfig', projectPath: svcC });
+    assert.equal(unopenedExplicit.isError, true);
+    assert.match(unopenedExplicit.content[0].text, /Target workspace is not open in IntelliJ IDEA/);
+    assert.match(unopenedExplicit.content[0].text, /from projectPath/);
+    assert.match(unopenedExplicit.content[0].text, /unopened-java-svc/);
+    await router3.close();
+  } finally {
+    await mock.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('12. sequential slicing & batch execution: eliminates IDEA head+tail truncation and batches queries/files concurrently', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-batch-'));
+  const svcA = join(tmp, 'svc-a');
+  const svcB = join(tmp, 'svc-b');
+  mkdirSync(svcA, { recursive: true });
+  mkdirSync(svcB, { recursive: true });
+  writeFileSync(join(svcA, 'pom.xml'), '<project/>');
+  writeFileSync(join(svcB, 'pom.xml'), '<project/>');
+
+  // Helper simulating IntelliJ IDEA 2026.3's exact read_file head(limit/2) + tail(limit/2) truncation
+  const makeIdeaReadOutput = (totalLines, offset = 1, limit = 2000) => {
+    const start = Math.max(1, offset);
+    const remaining = Math.max(0, totalLines - start + 1);
+    if (remaining <= limit) {
+      const rows = [];
+      for (let ln = start; ln <= totalLines; ln++) {
+        rows.push(`L${ln}: // line ${ln} content`);
+      }
+      return `${rows.join('\n')}\n`;
+    }
+    const headCount = Math.floor(limit / 2);
+    const tailCount = limit - headCount;
+    const omitted = remaining - headCount - tailCount;
+    const rows = [];
+    for (let ln = start; ln < start + headCount; ln++) {
+      rows.push(`L${ln}: // line ${ln} content`);
+    }
+    rows.push(`…${omitted} lines truncated…`);
+    for (let ln = totalLines - tailCount + 1; ln <= totalLines; ln++) {
+      rows.push(`L${ln}: // line ${ln} content`);
+    }
+    return `${rows.join('\n')}\n`;
+  };
+
+  // Unit check on sliceIdeaNumberedReadResult with tight char budget
+  const headTailSample = makeIdeaReadOutput(5670, 1, 2000);
+  const slicedUnit = sliceIdeaNumberedReadResult(headTailSample, { requestedLimit: 500, maxChars: 240 });
+  assert.equal(slicedUnit.isNumbered, true);
+  assert.equal(slicedUnit.hitCharBudget, true);
+  assert.equal(slicedUnit.totalLines, 5670);
+  assert.match(slicedUnit.text, /char budget reached/);
+  assert.match(slicedUnit.text, new RegExp(`pass offset=${slicedUnit.shownEnd + 1}`));
+
+  const fileLineCounts = {
+    'jar:///m2/userprofile-sources.jar!/JudgeClient.java': 784,
+    'jrt:///jdk!/java.base/java/util/Collections.java': 5670,
+    'jar:///m2/kconf-sources.jar!/KconfFactory.java': 120,
+  };
+
+  const mock = await startMockIdeaServer({
+    openProjects: [svcA, svcB],
+    readFileHandler(callArgs) {
+      const fp = callArgs.file_path;
+      if (fp.includes('outside-version')) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `File ${fp} is outside project, library, and SDK roots` }],
+        };
+      }
+      const total = fileLineCounts[fp] || 50;
+      return {
+        content: [{ type: 'text', text: makeIdeaReadOutput(total, callArgs.offset ?? 1, callArgs.limit ?? 2000) }],
+      };
+    },
+    searchSymbolHandler(callArgs) {
+      const payload = {
+        items: [
+          {
+            filePath: `jar:///m2/${callArgs.q}.jar!/com/demo/${callArgs.q}.class`,
+            startLine: 10,
+            startColumn: 1,
+            endLine: 80,
+            endColumn: 2,
+          },
+        ],
+        more: false,
+      };
+      return {
+        structuredContent: payload,
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    },
+  });
+
+  try {
+    const router = new IdeaBridgeRouter({
+      env: { AGY_IDEA_MCP_URL: mock.url, PLUGIN_DATA: join(tmp, 'data') },
+    });
+
+    // A. Single read (offset=90, limit=260) on 784-line file returns exact L90..L349 with zero tail duplication
+    const read784 = await router.callCuratedTool('idea_read_decompiled', {
+      file_path: 'jar:///m2/userprofile-sources.jar!/JudgeClient.java',
+      offset: 90,
+      limit: 260,
+      projectPath: svcA,
+    });
+    assert.ok(!read784.isError);
+    const txt784 = read784.content[0].text;
+    assert.ok(txt784.startsWith('L90: '), 'Should start at L90');
+    assert.ok(txt784.includes('L349: '), 'Should include exact L349');
+    assert.ok(!txt784.includes('L350: '), 'Must not include L350');
+    assert.ok(!txt784.includes('L784: '), 'Must not leak IDEA head+tail duplicated EOF lines');
+    assert.ok(!txt784.includes('lines truncated…'), 'Must strip upstream middle truncation marker');
+    assert.match(txt784, /Lines 90-349 of 784; 435 more lines, pass offset=350 to continue\./);
+    assert.ok(mock.recordedCalls.at(-1).args.limit >= 2000, 'Bridge must inflate upstream limit to keep head intact');
+
+    // B. Single read (offset=1, limit=500) on 5670-line Collections.java where upstream DOES head+tail truncate
+    const read5670 = await router.callCuratedTool('idea_read_decompiled', {
+      file_path: 'jrt:///jdk!/java.base/java/util/Collections.java',
+      offset: 1,
+      limit: 500,
+      projectPath: svcA,
+    });
+    assert.ok(!read5670.isError);
+    const txt5670 = read5670.content[0].text;
+    assert.ok(txt5670.startsWith('L1: '));
+    assert.ok(txt5670.includes('L500: '));
+    assert.ok(!txt5670.includes('L501: '));
+    assert.ok(!txt5670.includes('L5670: '), 'Tail lines from upstream head+tail must be discarded');
+    assert.match(txt5670, /Lines 1-500 of 5670; 5170 more lines, pass offset=501 to continue\./);
+
+    // C. Batch idea_read_decompiled with partial error preserves successful entries
+    const batchRead = await router.callCuratedTool('idea_read_decompiled', {
+      projectPath: svcA,
+      files: [
+        { file_path: 'jar:///m2/kconf-sources.jar!/KconfFactory.java', offset: 1, limit: 120 },
+        { file_path: '/m2/outside-version.jar!/Other.class', offset: 1, limit: 50 },
+        { file_path: 'jar:///m2/userprofile-sources.jar!/JudgeClient.java', offset: 1, limit: 40 },
+      ],
+    });
+    assert.ok(!batchRead.isError, 'Partial error in batch read must not discard successful files');
+    const batchReadTxt = batchRead.content[0].text;
+    assert.match(batchReadTxt, /=== \[1\/3\] jar:\/\/\/m2\/kconf-sources\.jar!\/KconfFactory\.java ===/);
+    assert.match(batchReadTxt, /Lines 1-120 of 120 \(EOF\)\./);
+    assert.match(batchReadTxt, /=== \[2\/3\] \/m2\/outside-version\.jar!\/Other\.class \(ERROR\) ===/);
+    assert.match(batchReadTxt, /outside project, library, and SDK roots/);
+    assert.match(batchReadTxt, /=== \[3\/3\] jar:\/\/\/m2\/userprofile-sources\.jar!\/JudgeClient\.java ===/);
+    assert.match(batchReadTxt, /Lines 1-40 of 784; 744 more lines, pass offset=41 to continue\./);
+
+    // D. Batch idea_search_symbol queries executes concurrently and merges structured results
+    const batchSearch = await router.callCuratedTool('idea_search_symbol', {
+      projectPath: svcA,
+      queries: ['OrderService', 'KconfFactory', 'JudgeClient'],
+      include_external: true,
+    });
+    assert.ok(!batchSearch.isError);
+    const parsedSearch = JSON.parse(batchSearch.content[0].text);
+    assert.equal(parsedSearch.results.length, 3);
+    assert.deepEqual(parsedSearch.results.map((r) => r.q), ['OrderService', 'KconfFactory', 'JudgeClient']);
+    assert.equal(parsedSearch.results[1].items[0].filePath, 'jar:///m2/KconfFactory.jar!/com/demo/KconfFactory.class');
+
+    // E. Validation errors when neither single nor batch field is supplied
+    const emptySearch = await router.callCuratedTool('idea_search_symbol', { projectPath: svcA });
+    assert.equal(emptySearch.isError, true);
+    assert.match(emptySearch.content[0].text, /requires non-empty/);
+    const emptyRead = await router.callCuratedTool('idea_read_decompiled', { projectPath: svcA });
+    assert.equal(emptyRead.isError, true);
+    assert.match(emptyRead.content[0].text, /requires non-empty/);
+
+    // F. Batch self-healing probes only 1 step before retrying all queries on matched root
+    const mono = join(tmp, 'mono-only-a');
+    const nestedSvc = join(mono, 'svc-nested');
+    mkdirSync(nestedSvc, { recursive: true });
+    writeFileSync(join(mono, 'pom.xml'), '<project/>');
+    const mock2 = await startMockIdeaServer({
+      openProjects: [nestedSvc, svcB],
+      searchSymbolHandler: (callArgs) => ({
+        structuredContent: { items: [{ filePath: `src/${callArgs.q}.java` }], more: false },
+        content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: `src/${callArgs.q}.java` }], more: false }) }],
+      }),
+    });
+    try {
+      const healRouter2 = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mock2.url, PLUGIN_DATA: join(tmp, 'data-heal2') },
+      });
+      healRouter2.setUpstreamRoots([pathToFileURL(mono).href]);
+      const healedBatch = await healRouter2.callCuratedTool('idea_search_symbol', {
+        queries: ['Alpha', 'Beta', 'Gamma'],
+      });
+      assert.ok(!healedBatch.isError);
+      // 1 failed probe against mono + 3 successful calls against nestedSvc = 4 total calls (not 3 + 3 = 6)
+      assert.equal(mock2.recordedCalls.length, 4);
+      assert.equal(mock2.recordedCalls[0].args.projectPath, canonicalizePath(mono));
+      assert.equal(mock2.recordedCalls[1].args.projectPath, canonicalizePath(nestedSvc));
+      await healRouter2.close();
+    } finally {
+      await mock2.close();
+    }
+
+    await router.close();
+  } finally {
+    await mock.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('13. review regressions: relative paths, 1-open-project safety, concurrent 404 recovery, TTL, symlinks, and batch edge cases', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-rev13-'));
+  const svcA = join(tmp, 'svc-a');
+  const svcB = join(tmp, 'svc-b');
+  const svcC = join(tmp, 'svc-c');
+  const linkSvcA = join(tmp, 'link-svc-a');
+  for (const dir of [svcA, svcB, svcC]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pom.xml'), '<project/>');
+  }
+  symlinkSync(svcA, linkSvcA, process.platform === 'win32' ? 'junction' : 'dir');
+
+  try {
+    // 1. P0 #1: Relative file paths must NOT pollute authoritative hints and must fall back cleanly to active JVM session
+    const data1 = join(tmp, 'data-rel');
+    const mock1 = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    const env1 = { AGY_IDEA_MCP_URL: mock1.url, PLUGIN_DATA: data1 };
+    try {
+      await runHookEvent('SessionStart', { conversationId: 'conv-rel', workspacePaths: [svcA], cwd: svcA }, { env: env1 });
+      const router = new IdeaBridgeRouter({ env: env1 });
+      const relDiag = await router.callCuratedTool('idea_diagnostics', { files: ['src/main/java/Order.java'] });
+      assert.ok(!relDiag.isError, 'Relative file path must fall back to recorded active JVM workspace');
+      assert.equal(mock1.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+      assert.deepEqual(mock1.recordedCalls.at(-1).args.files, ['src/main/java/Order.java']);
+      await router.close();
+    } finally {
+      await mock1.close();
+    }
+
+    // 2. P0 #2: When IDEA has only 1 open project (svcB), unopened active JVM workspace(s) must NEVER silently execute on svcB
+    const data2 = join(tmp, 'data-single-open');
+    const mock2 = await startMockIdeaServer({ openProjects: [svcB] });
+    const env2 = { AGY_IDEA_MCP_URL: mock2.url, PLUGIN_DATA: data2 };
+    try {
+      await runHookEvent('SessionStart', { conversationId: 'conv-unopened-a', workspacePaths: [svcA], cwd: svcA }, { env: env2 });
+      const router = new IdeaBridgeRouter({ env: env2 });
+      const firstTry = await router.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.equal(firstTry.isError, true, 'First call from unopened svcA must not silently query svcB');
+      const secondTry = await router.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.equal(secondTry.isError, true, 'Second call after caching openProjects=[svcB] must STILL refuse silently querying svcB');
+
+      // Two unopened active JVM sessions [svcA, svcC] with 1 open project [svcB] must also refuse silently querying svcB
+      await runHookEvent('SessionStart', { conversationId: 'conv-unopened-c', workspacePaths: [svcC], cwd: svcC }, { env: env2 });
+      const routerFresh = new IdeaBridgeRouter({ env: env2 });
+      const twoUnopened = await routerFresh.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.equal(twoUnopened.isError, true, 'Two unopened active sessions must probe and refuse querying svcB');
+      assert.match(twoUnopened.content[0].text, /Could not auto-determine target IntelliJ IDEA project/);
+
+      // If IDEA opens svcA (unique match among [svcA, svcC]), sentinel probe self-heals to svcA cleanly
+      mock2.setOpenProjects([svcA]);
+      const routerHeal = new IdeaBridgeRouter({ env: env2 });
+      const healedSingle = await routerHeal.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.ok(!healedSingle.isError);
+      assert.equal(mock2.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+      await routerHeal.close();
+      await routerFresh.close();
+      await router.close();
+    } finally {
+      await mock2.close();
+    }
+
+    // 3. P1 #3 + #5: 4 concurrent batch calls hitting HTTP 404 coalesce onto 1 reconnect, and McpRpcError on 1 item keeps others
+    const mock3 = await startMockIdeaServer({
+      openProjects: [svcA],
+      readFileHandler(callArgs) {
+        if (callArgs.file_path.includes('Boom.class')) {
+          return { rpcError: { code: -32000, message: 'Decompiler exploded' } };
+        }
+        return {
+          content: [{ type: 'text', text: `L1: // ${callArgs.file_path}\nL2: class Ok {}\n` }],
+        };
+      },
+      searchSymbolHandler(callArgs) {
+        if (callArgs.q === 'HugeRaw') {
+          return { content: [{ type: 'text', text: 'X'.repeat(40_000) }] };
+        }
+        return {
+          structuredContent: { items: [{ filePath: `src/${callArgs.q}.java` }], more: false },
+          content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: `src/${callArgs.q}.java` }], more: false }) }],
+        };
+      },
+    });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mock3.url, PLUGIN_DATA: join(tmp, 'data-conc') },
+      });
+      // Establish initial session (session #1)
+      const warm = await router.callCuratedTool('idea_search_symbol', { q: 'Warm', projectPath: svcA });
+      assert.ok(!warm.isError);
+      assert.equal(mock3.getSessionCount(), 1);
+
+      // Invalidate session -> fire 4 concurrent batch queries -> MUST coalesce into exactly 1 reconnect (total 2 sessions)
+      mock3.invalidateAllSessions();
+      const after404Batch = await router.callCuratedTool('idea_search_symbol', {
+        queries: ['Q1', 'Q2', 'Q3', 'Q4'],
+        projectPath: svcA,
+      });
+      assert.ok(!after404Batch.isError);
+      const parsed404 = JSON.parse(after404Batch.content[0].text);
+      assert.equal(parsed404.results.length, 4);
+      assert.equal(mock3.getSessionCount(), 2, 'Concurrent 404s must coalesce onto a single reconnect session');
+
+      // P1 #5: Non-connection McpRpcError on 1 batch read entry must NOT drop successful sibling entries
+      const rpcErrBatch = await router.callCuratedTool('idea_read_decompiled', {
+        projectPath: svcA,
+        files: [
+          { file_path: 'jar:///a.jar!/Good1.class' },
+          { file_path: 'jar:///a.jar!/Boom.class' },
+          { file_path: 'jar:///a.jar!/Good2.class' },
+        ],
+      });
+      assert.ok(!rpcErrBatch.isError);
+      assert.match(rpcErrBatch.content[0].text, /=== \[1\/3\] jar:\/\/\/a\.jar!\/Good1\.class ===/);
+      assert.match(rpcErrBatch.content[0].text, /=== \[2\/3\] jar:\/\/\/a\.jar!\/Boom\.class \(ERROR\) ===/);
+      assert.match(rpcErrBatch.content[0].text, /Decompiler exploded/);
+      assert.match(rpcErrBatch.content[0].text, /=== \[3\/3\] jar:\/\/\/a\.jar!\/Good2\.class ===/);
+
+      // P1 #7: Empty files: [] / queries: [] with single file_path / q stay in single mode; combined file_path + files merges both
+      const singleWithEmptyFiles = await router.callCuratedTool('idea_read_decompiled', {
+        file_path: 'jar:///a.jar!/Good1.class',
+        files: [],
+        projectPath: svcA,
+      });
+      assert.ok(!singleWithEmptyFiles.isError);
+      assert.ok(!singleWithEmptyFiles.content[0].text.includes('=== [1/1]'), 'files: [] must not wrap single read in batch header');
+
+      const combinedRead = await router.callCuratedTool('idea_read_decompiled', {
+        file_path: 'jar:///a.jar!/Good1.class',
+        files: [{ file_path: 'jar:///a.jar!/Good2.class' }],
+        projectPath: svcA,
+      });
+      assert.ok(!combinedRead.isError);
+      assert.match(combinedRead.content[0].text, /=== \[1\/2\] jar:\/\/\/a\.jar!\/Good1\.class ===/);
+      assert.match(combinedRead.content[0].text, /=== \[2\/2\] jar:\/\/\/a\.jar!\/Good2\.class ===/);
+
+      const singleWithEmptyQueries = await router.callCuratedTool('idea_search_symbol', {
+        q: 'Solo',
+        queries: [],
+        projectPath: svcA,
+      });
+      assert.ok(!singleWithEmptyQueries.isError);
+      assert.ok(!JSON.parse(singleWithEmptyQueries.content[0].text).results, 'queries: [] must stay single-query format');
+
+      // P1 #8: Oversized raw response in batch search is actually truncated under 32_000 chars
+      const hugeBatch = await router.callCuratedTool('idea_search_symbol', {
+        queries: ['HugeRaw', 'Small'],
+        projectPath: svcA,
+      });
+      assert.ok(!hugeBatch.isError);
+      assert.ok(hugeBatch.content[0].text.length <= 32_000, `Batch search must enforce maxChars (actual=${hugeBatch.content[0].text.length})`);
+      assert.equal(JSON.parse(hugeBatch.content[0].text).truncated, true);
+
+      await router.close();
+    } finally {
+      await mock3.close();
+    }
+
+    // 4. P1 #4: Stale knownOpenProjects TTL expires and catches newly opened second active project ambiguity
+    const data4 = join(tmp, 'data-ttl');
+    const mock4 = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    const env4 = { AGY_IDEA_MCP_URL: mock4.url, PLUGIN_DATA: data4 };
+    try {
+      await runHookEvent('SessionStart', { conversationId: 'conv-a', workspacePaths: [svcA], cwd: svcA }, { env: env4 });
+      await runHookEvent('SessionStart', { conversationId: 'conv-c', workspacePaths: [svcC], cwd: svcC }, { env: env4 });
+      const router = new IdeaBridgeRouter({ env: env4, openProjectsCacheTtlMs: 30 });
+      const firstOk = await router.callCuratedTool('idea_search_symbol', { q: 'T1' });
+      assert.ok(!firstOk.isError);
+      assert.equal(mock4.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+
+      // User opens svcC in IDEA -> after TTL expires, router re-probes and detects ambiguity between svcA and svcC
+      mock4.setOpenProjects([svcA, svcB, svcC]);
+      await new Promise((r) => setTimeout(r, 45));
+      const afterOpenC = await router.callCuratedTool('idea_search_symbol', { q: 'T2' });
+      assert.equal(afterOpenC.isError, true);
+      assert.match(afterOpenC.content[0].text, /Multiple active workspaces match open IntelliJ IDEA projects/);
+      await router.close();
+    } finally {
+      await mock4.close();
+    }
+
+    // 5. P1 #9: Symlinked open project path in IDEA self-heals using IDEA's raw symlink path
+    const mockSym = await startMockIdeaServer({
+      openProjects: [linkSvcA],
+      preserveRawOpenProjects: true,
+    });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mockSym.url, PLUGIN_DATA: join(tmp, 'data-sym') },
+      });
+      const symRes = await router.callCuratedTool('idea_search_symbol', {
+        q: 'SymClass',
+        projectPath: svcA, // canonical realpath, while IDEA expects raw symlink path linkSvcA
+      });
+      assert.ok(!symRes.isError, 'Should self-heal by retrying with IDEA raw symlink openProject path');
+      assert.equal(mockSym.recordedCalls.at(-1).args.projectPath, linkSvcA);
+      await router.close();
+    } finally {
+      await mockSym.close();
+    }
+
+    // 6. P1 #6: Single/last line exceeding char budget reports EOF without bogus "0 more lines, pass offset=N+1"
+    const hugeLastLine = `L10: ${'A'.repeat(1200)}\n`;
+    const slicedLast = sliceIdeaNumberedReadResult(hugeLastLine, { requestedLimit: 50, maxChars: 300 });
+    assert.match(slicedLast.text, /Lines 10-10 of 10 \(EOF; line truncated at char budget\)\./);
+    assert.ok(!slicedLast.text.includes('0 more lines'));
+    assert.ok(!slicedLast.text.includes('pass offset=11'));
+
+    // 7. P2 #1 & #6: TTL expiration, invalid updatedAt handling, and Stop hook refreshing read-only JVM session
+    const dataTtl = join(tmp, 'data-ws-ttl');
+    const wsDir = join(dataTtl, 'workspaces');
+    mkdirSync(wsDir, { recursive: true });
+    const oldFile = join(wsDir, 'stale.json');
+    const oldTs = Date.now() - 3 * 60 * 60 * 1000;
+    writeFileSync(oldFile, JSON.stringify({ roots: [svcA], updatedAt: oldTs }));
+    const badTsFile = join(wsDir, 'badts.json');
+    writeFileSync(badTsFile, JSON.stringify({ roots: [svcB], updatedAt: 'corrupt' }));
+    const oldDate = new Date(oldTs);
+    utimesSync(badTsFile, oldDate, oldDate);
+    assert.deepEqual(loadActiveWorkspaceHints(dataTtl).allRoots, []);
+
+    // Stop hook with read-only workspacePaths refreshes JVM workspace hint without touching IDEA
+    await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-readonly', workspacePaths: [svcA], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env: { PLUGIN_DATA: dataTtl } },
+    );
+    assert.deepEqual(loadActiveWorkspaceHints(dataTtl).allRoots, [canonicalizePath(svcA)]);
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

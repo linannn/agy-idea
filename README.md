@@ -28,9 +28,9 @@ IntelliJ IDEA 2026.2+ ships with a built-in MCP Server (up to **56 raw tools / ~
 
 **Agy IDEA** solves all five as a **pure background, zero-runtime-dependency Node.js (>=20) plugin**:
 
-- **Dynamic Discovery, Multi-Project Routing & Silent Offline Mode**: Parses JetBrains `options/mcpServer.xml`, probes active `/stream` endpoints in `<300ms`, auto-injects `projectPath`, self-heals multi-window `OpenProjects` mismatches, detects disabled bundled plugins (`disabled_plugins.txt`), and sleeps silently when IDEA is closed.
-- **94%+ Schema Token Reduction & Bidirectional Path Normalization**: Distills 56 raw tools (~31.2K tokens) down to **8 sanitized semantic PSI tools (~1.8K tokens total; 3 high-frequency tools eager ~0.7K tokens, 5 lazy)**, automatically converts workspace absolute paths into IDEA project-relative paths, and hard-blocks conflicting write/terminal tools.
-- **Dedicated Fernflower Decompiler (`idea_read_decompiled`)**: Cleanly separated from native `read_file`—pair with `idea_search_symbol(include_external: true)` to inspect third-party `.jar!/` and JDK `jrt://` / `src.zip!/` classes without guessing signatures.
+- **Dynamic Discovery, Multi-Session Routing & Silent Offline Mode**: Parses JetBrains `options/mcpServer.xml`, probes active `/stream` endpoints in `<300ms`, isolates per-conversation JVM workspace hints (avoiding cross-session pollution from non-JVM repos), auto-injects `projectPath`, self-heals multi-window `OpenProjects` mismatches, detects disabled bundled plugins (`disabled_plugins.txt`), and sleeps silently when IDEA is closed.
+- **93%+ Schema Token Reduction, Batch Execution & Bidirectional Path Normalization**: Distills 56 raw tools (~31.2K tokens) down to **8 sanitized semantic PSI tools (~2.0K tokens total; 4 high-frequency tools eager ~1.0K tokens, 4 lazy)**, batches concurrent `queries` / `files` in a single MCP call to eliminate serial tool-review latency, automatically converts workspace absolute paths into IDEA project-relative paths, and hard-blocks conflicting write/terminal tools.
+- **External Library Sources & Fernflower Decompiler (`idea_read_decompiled`)**: Cleanly separated from native `read_file`—pair with `idea_search_symbol(include_external: true)` to inspect attached `*-sources.jar!/.../*.java|*.kt`, decompiled `.jar!/.../*.class`, and JDK `jrt://` / `src.zip!/` classes with exact sequential `offset`/`limit` slicing (eliminating IDEA's head+tail mid-file truncation).
 - **Millisecond Auto-Compile Redline Guard (`PostToolUse` + `Stop` Hooks)**: Tracks modified `.java`, `.kt`, `.kts`, `.scala`, and `.groovy` files across native edits, `agy-fast` `apply_edits`, and `idea_rename_symbol`, checking them via IDEA's in-memory PSI compiler (~330ms end-to-end, versus 40s `mvn compile`) right before the agent finishes—bouncing real compilation errors back for immediate repair with strict anti-loop caps.
 
 ---
@@ -77,15 +77,15 @@ Once enabled, `agy-idea` connects automatically—even if you launch IntelliJ ID
 
 ## Curated MCP Tools
 
-### Core Semantic Tools (8 Tools: 3 Eager + 5 Lazy)
+### Core Semantic Tools (8 Tools: 4 Eager + 4 Lazy)
 
 | Tool | Loading | Upstream IDEA Tool | Purpose |
 | --- | --- | --- | --- |
 | `idea_diagnostics` | Eager | `lint_files` | Millisecond in-memory PSI/compiler error & warning check on specific files |
-| `idea_read_decompiled` | Eager | `read_file` | Read Fernflower-decompiled bytecode from `jar://`, `jrt://`, `src.zip!/`, or `.jar!/pkg/Foo.class` |
-| `idea_search_symbol` | Eager | `search_symbol` | Symbol index search (`include_external: true` locates JAR/JDK paths for `idea_read_decompiled`) |
+| `idea_read_decompiled` | Eager | `read_file` | Read `*-sources.jar!/.../*.java|*.kt` or Fernflower-decompiled `.jar!/`, `jar://`, `jrt://` with sequential slicing and batch `files` |
+| `idea_search_symbol` | Eager | `search_symbol` | Symbol index search (`queries` batching; `include_external: true` locates dependency/JDK paths for `idea_read_decompiled`) |
+| `idea_call_hierarchy` | Eager | `analyze_calls` | True PSI incoming/outgoing call tree across interfaces, overrides, constructors & external JARs |
 | `idea_symbol_info` | Lazy | `get_symbol_info` | Quick Documentation, generic type inference & method signature at 1-based `line`/`column` |
-| `idea_call_hierarchy` | Lazy | `analyze_calls` | True PSI incoming/outgoing call tree across interfaces, overrides & constructors |
 | `idea_rename_symbol` | Lazy | `rename_refactoring` | Cross-module safe PSI rename refactoring (updates all call sites, overrides & imports) |
 | `idea_execute_run` | Lazy | `execute_run_configuration` | Run a configuration or a single JUnit `@Test` method (`filePath` + `line`) and capture output |
 | `idea_build_project` | Lazy | `build_project` | Trigger incremental JPS/Gradle codegen (Lombok, MapStruct, QueryDSL, Protobuf) when needed |
@@ -125,7 +125,7 @@ Configure via environment variables or `$PLUGIN_DATA/config.json`:
 ## Development & Validation
 
 ```bash
-npm test              # Isolated 9-suite test runner + real IDEA 2026.2.1 schema contract check
+npm test              # Isolated 13-suite test runner + real IDEA 2026.2.1 schema contract check
 npm run validate      # Run `agy plugin validate --strict .`
 npm run install-plugin
 ```

@@ -6,6 +6,9 @@
         "${PLUGIN_ROOT}/src/mcp-bridge.mjs"
       ],
       "tools": {
+        "idea_call_hierarchy": {
+          "eager": true
+        },
         "idea_diagnostics": {
           "eager": true
         },

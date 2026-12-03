@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 
 export const BASE_MCP_PORT = 64342;
+export const ACTIVE_WORKSPACE_TTL_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_CANDIDATE_PORTS = [
   64342,
   64362,
@@ -210,6 +211,44 @@ export function matchOpenProjectRoot(openProjectPaths, candidates = []) {
   }
 
   return '';
+}
+
+/**
+ * Returns all distinct open project roots matched by any candidate path.
+ * Used to detect multi-session ambiguity when several active JVM workspaces are open concurrently.
+ */
+export function matchOpenProjectRoots(openProjectPaths, candidates = []) {
+  if (!Array.isArray(openProjectPaths) || openProjectPaths.length === 0) return [];
+  const canonProjects = openProjectPaths
+    .map((p) => ({ raw: p, canon: canonicalizePath(p) }))
+    .filter((p) => p.canon);
+  if (canonProjects.length === 0) return [];
+
+  const validCandidates = [...new Set(candidates.map((c) => canonicalizePath(c)).filter(Boolean))];
+  const matched = [];
+  const seen = new Set();
+  const addMatch = (canon) => {
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      matched.push(canon);
+    }
+  };
+
+  for (const cand of validCandidates) {
+    const containing = canonProjects
+      .filter((proj) => isSubpathOrEqual(proj.canon, cand))
+      .sort((a, b) => b.canon.length - a.canon.length);
+    if (containing.length > 0) {
+      addMatch(containing[0].canon);
+      continue;
+    }
+    const nested = canonProjects.filter((proj) => isSubpathOrEqual(cand, proj.canon));
+    for (const proj of nested) {
+      addMatch(proj.canon);
+    }
+  }
+
+  return matched;
 }
 
 /**
@@ -440,16 +479,118 @@ export function findDisabledMcpPlugins(env = process.env) {
   return found;
 }
 
-export function loadActiveWorkspaceHint(dataDir = resolveDataDir()) {
-  const file = join(dataDir, 'active-workspace.json');
-  try {
-    if (!existsSync(file)) return { workspacePaths: [], cwd: '' };
-    const parsed = JSON.parse(readFileSync(file, 'utf-8'));
-    return {
-      workspacePaths: Array.isArray(parsed?.workspacePaths) ? parsed.workspacePaths.filter(Boolean) : [],
-      cwd: typeof parsed?.cwd === 'string' ? parsed.cwd : '',
-    };
-  } catch {
-    return { workspacePaths: [], cwd: '' };
+function extractJvmRootsFromRecord(record) {
+  const rawPaths = [];
+  if (Array.isArray(record?.roots)) {
+    rawPaths.push(...record.roots);
   }
+  if (Array.isArray(record?.workspacePaths)) {
+    rawPaths.push(...record.workspacePaths);
+  }
+  if (typeof record?.cwd === 'string' && record.cwd.trim()) {
+    rawPaths.push(record.cwd.trim());
+  }
+  const roots = [];
+  const seen = new Set();
+  for (const p of rawPaths) {
+    if (typeof p !== 'string' || !p.trim()) continue;
+    const inferred = inferProjectRootFromPath(p);
+    if (!inferred) continue;
+    const canon = canonicalizePath(inferred);
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      roots.push(canon);
+    }
+  }
+  return roots;
+}
+
+function resolveRecordTimestamp(filePath, parsed) {
+  const raw = Number(parsed?.updatedAt);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  try {
+    const mtime = statSync(filePath).mtimeMs;
+    return Number.isFinite(mtime) && mtime > 0 ? mtime : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function loadActiveWorkspaceHints(
+  dataDir = resolveDataDir(),
+  { ttlMs = ACTIVE_WORKSPACE_TTL_MS, now = Date.now() } = {},
+) {
+  const sessions = [];
+  const workspacesDir = join(dataDir, 'workspaces');
+
+  if (existsSync(workspacesDir)) {
+    let entries = [];
+    try {
+      entries = readdirSync(workspacesDir).filter((name) => name.endsWith('.json'));
+    } catch {
+      entries = [];
+    }
+    for (const name of entries) {
+      try {
+        const fullPath = join(workspacesDir, name);
+        const parsed = JSON.parse(readFileSync(fullPath, 'utf-8'));
+        const updatedAt = resolveRecordTimestamp(fullPath, parsed);
+        if (ttlMs > 0 && (updatedAt <= 0 || now - updatedAt > ttlMs)) continue;
+        const roots = extractJvmRootsFromRecord(parsed);
+        if (roots.length > 0) {
+          sessions.push({
+            conversationKey: name.slice(0, -5),
+            roots,
+            updatedAt,
+          });
+        }
+      } catch {
+        // ignore unreadable/partial session hint file
+      }
+    }
+  }
+
+  if (sessions.length === 0) {
+    // Backward-compatible fallback for legacy single-file active-workspace.json (JVM repos only)
+    const legacyFile = join(dataDir, 'active-workspace.json');
+    try {
+      if (existsSync(legacyFile)) {
+        const parsed = JSON.parse(readFileSync(legacyFile, 'utf-8'));
+        const updatedAt = resolveRecordTimestamp(legacyFile, parsed);
+        if (!(ttlMs > 0 && (updatedAt <= 0 || now - updatedAt > ttlMs))) {
+          const roots = extractJvmRootsFromRecord(parsed);
+          if (roots.length > 0) {
+            sessions.push({
+              conversationKey: 'legacy',
+              roots,
+              updatedAt,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore invalid legacy hint file
+    }
+  }
+
+  sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+  const allRoots = [];
+  const seen = new Set();
+  for (const s of sessions) {
+    for (const r of s.roots) {
+      if (!seen.has(r)) {
+        seen.add(r);
+        allRoots.push(r);
+      }
+    }
+  }
+  return { sessions, allRoots };
+}
+
+export function loadActiveWorkspaceHint(dataDir = resolveDataDir()) {
+  const { allRoots } = loadActiveWorkspaceHints(dataDir);
+  return {
+    workspacePaths: allRoots,
+    cwd: allRoots[0] || '',
+  };
 }

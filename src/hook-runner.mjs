@@ -34,6 +34,7 @@ const IDEA_RENAME_TOOLS = new Set([
 ]);
 const AGY_IDEA_SERVERS = new Set(['agy-idea', 'agy-idea_agy-idea']);
 const STALE_STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const WORKSPACE_HINT_REFRESH_MS = 60 * 1000;
 const MAX_REPORTED_ERRORS = 15;
 const MAX_REASON_CHARS = 2400;
 
@@ -236,29 +237,56 @@ function extractPostToolJvmPaths(action, payload) {
   return [];
 }
 
-function recordActiveWorkspace(dataDir, payload) {
+function recordActiveWorkspace(dataDir, safeKey, payload, extraPaths = []) {
   const workspacePaths = Array.isArray(payload?.workspacePaths)
     ? payload.workspacePaths.filter((p) => typeof p === 'string' && p.trim())
     : [];
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd.trim() : '';
-  if (workspacePaths.length === 0 && !cwd) return;
+  const rawCandidates = [
+    ...workspacePaths,
+    ...(cwd ? [cwd] : []),
+    ...(Array.isArray(extraPaths) ? extraPaths : []),
+  ];
+  if (rawCandidates.length === 0) return;
 
-  const hintFile = join(dataDir, 'active-workspace.json');
+  // Only record JVM/IDEA workspaces so concurrent Python/JS/docs sessions never pollute fallback hints
+  const jvmRoots = [];
+  const seen = new Set();
+  for (const raw of rawCandidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const inferred = inferProjectRootFromPath(raw);
+    if (!inferred) continue;
+    const canon = canonicalizePath(inferred);
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      jvmRoots.push(canon);
+    }
+  }
+  if (jvmRoots.length === 0) return;
+
+  const workspacesDir = join(dataDir, 'workspaces');
+  const hintFile = join(workspacesDir, `${safeKey}.json`);
+  const now = Date.now();
   try {
     if (existsSync(hintFile)) {
       const prev = JSON.parse(readFileSync(hintFile, 'utf-8'));
-      const sameWs = JSON.stringify(prev?.workspacePaths || []) === JSON.stringify(workspacePaths);
-      const sameCwd = (prev?.cwd || '') === cwd;
-      if (sameWs && sameCwd) return;
+      const sameRoots = JSON.stringify(prev?.roots || []) === JSON.stringify(jvmRoots);
+      const prevTs = Number(prev?.updatedAt || 0);
+      if (sameRoots && prevTs > 0 && now - prevTs < WORKSPACE_HINT_REFRESH_MS) {
+        return;
+      }
     }
   } catch {
     // overwrite invalid hint file
   }
   atomicWriteJson(hintFile, {
+    conversationId: String(payload?.conversationId || 'default'),
+    roots: jvmRoots,
     workspacePaths,
     cwd,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
+  maybePruneStaleFiles(workspacesDir);
 }
 
 function readDirtyLog(dirtyLogFile) {
@@ -412,7 +440,7 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
   const guardFile = join(dirtyDir, `${safeKey}.guard.json`);
 
   if (eventName === 'SessionStart') {
-    recordActiveWorkspace(dataDir, payload);
+    recordActiveWorkspace(dataDir, safeKey, payload);
     return {};
   }
 
@@ -425,7 +453,8 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return {};
     }
 
-    recordActiveWorkspace(dataDir, payload);
+    const editedPaths = extractPostToolJvmPaths(action, payload);
+    recordActiveWorkspace(dataDir, safeKey, payload, editedPaths);
 
     if (payload?.error) {
       const errText = String(payload.error);
@@ -438,7 +467,6 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       }
     }
 
-    const editedPaths = extractPostToolJvmPaths(action, payload);
     if (editedPaths.length === 0) {
       return {};
     }
@@ -458,6 +486,9 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
   }
 
   if (eventName === 'Stop') {
+    // Keep long read-only JVM sessions alive past the workspace TTL (throttled to once per 60s)
+    recordActiveWorkspace(dataDir, safeKey, payload);
+
     const clearAll = () => {
       rmSync(dirtyLogFile, { force: true });
       rmSync(guardFile, { force: true });

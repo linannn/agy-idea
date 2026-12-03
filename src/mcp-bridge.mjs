@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalizePath,
@@ -7,8 +8,10 @@ import {
   findDisabledMcpPlugins,
   inferProjectRootFromPath,
   isNoSuitableProjectError,
-  loadActiveWorkspaceHint,
+  isVirtualIdePath,
+  loadActiveWorkspaceHints,
   matchOpenProjectRoot,
+  matchOpenProjectRoots,
   resolveDataDir,
 } from './discovery.mjs';
 import { discoverAndConnectIdeaClient } from './stream-client.mjs';
@@ -21,6 +24,8 @@ import {
 
 const BRIDGE_NAME = 'agy-idea';
 const BRIDGE_VERSION = '1.0.0';
+const BATCH_CONCURRENCY = 4;
+const OPEN_PROJECTS_CACHE_TTL_MS = 30_000;
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const LONG_RUNNING_UPSTREAM_TOOLS = new Set([
   'execute_run_configuration',
@@ -53,14 +58,56 @@ function isRecoverableConnectionError(err) {
   return /ECONNREFUSED|ECONNRESET|socket hang up|HTTP 404/i.test(msg);
 }
 
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        results[idx] = await worker(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+function resolveRawOpenProjectPath(openProjects, matchedCanon) {
+  if (!matchedCanon) return '';
+  const exact = openProjects.find((p) => canonicalizePath(p) === matchedCanon);
+  return exact || matchedCanon;
+}
+
 export class IdeaBridgeRouter {
   constructor(options = {}) {
     this.env = options.env || process.env;
     this.dataDir = options.dataDir || resolveDataDir(this.env);
     this.probeTimeoutMs = options.probeTimeoutMs || 300;
+    this.openProjectsCacheTtlMs = Number.isInteger(options.openProjectsCacheTtlMs)
+      ? options.openProjectsCacheTtlMs
+      : OPEN_PROJECTS_CACHE_TTL_MS;
     this.client = null;
     this.knownOpenProjects = [];
+    this.knownOpenProjectsUpdatedAt = 0;
     this.upstreamRoots = [];
+  }
+
+  _getFreshOpenProjects() {
+    if (this.knownOpenProjects.length === 0) return [];
+    if (this.openProjectsCacheTtlMs > 0 && Date.now() - this.knownOpenProjectsUpdatedAt > this.openProjectsCacheTtlMs) {
+      return [];
+    }
+    return this.knownOpenProjects;
+  }
+
+  _setKnownOpenProjects(openProjects = []) {
+    this.knownOpenProjects = Array.isArray(openProjects) ? [...openProjects] : [];
+    this.knownOpenProjectsUpdatedAt = this.knownOpenProjects.length > 0 ? Date.now() : 0;
+  }
+
+  _getProbeSentinelPath() {
+    return join(this.dataDir, '__agy_idea_probe__');
   }
 
   setUpstreamRoots(roots = []) {
@@ -87,71 +134,96 @@ export class IdeaBridgeRouter {
     return this.client;
   }
 
-  _collectCandidatePaths(toolDef, rawArgs) {
-    const candidates = [];
-    if (typeof rawArgs?.projectPath === 'string' && rawArgs.projectPath.trim()) {
-      candidates.push(rawArgs.projectPath.trim());
-    }
-    const argHints = toolDef.extractPathHints ? toolDef.extractPathHints(rawArgs) : [];
-    for (const h of argHints) {
-      if (typeof h === 'string' && h.trim()) {
-        const inferred = inferProjectRootFromPath(h);
-        if (inferred) candidates.push(inferred);
-        candidates.push(h);
+  _resolveProjectCandidates(toolDef, rawArgs) {
+    const explicitProjectPath = typeof rawArgs?.projectPath === 'string' && rawArgs.projectPath.trim()
+      ? canonicalizePath(rawArgs.projectPath.trim())
+      : '';
+
+    const argHints = [];
+    const rawHints = toolDef.extractPathHints ? toolDef.extractPathHints(rawArgs) : [];
+    for (const h of rawHints) {
+      const trimmed = typeof h === 'string' ? h.trim() : '';
+      // Only absolute paths / file:// URIs carry workspace root information; relative paths must not pollute authoritative hints
+      if (!trimmed || isVirtualIdePath(trimmed) || (!isAbsolute(trimmed) && !trimmed.startsWith('file://'))) {
+        continue;
       }
+      const inferred = inferProjectRootFromPath(trimmed);
+      if (inferred) argHints.push(canonicalizePath(inferred));
+      const canonH = canonicalizePath(trimmed);
+      if (canonH) argHints.push(canonH);
     }
-    for (const root of this.upstreamRoots) {
-      candidates.push(root);
-    }
-    const wsHint = loadActiveWorkspaceHint(this.dataDir);
-    for (const ws of wsHint.workspacePaths) {
-      candidates.push(ws);
-    }
-    if (wsHint.cwd) {
-      candidates.push(wsHint.cwd);
-    }
+    const uniqueArgHints = [...new Set(argHints.filter(Boolean))];
+    const upstreamRoots = [...this.upstreamRoots];
+
+    const wsHints = loadActiveWorkspaceHints(this.dataDir);
+    const fallbackRoots = [...wsHints.allRoots];
     const procCwd = process.cwd();
     const home = homedir();
     if (procCwd && procCwd !== '/' && procCwd !== home) {
       const inferredFromCwd = inferProjectRootFromPath(procCwd);
-      if (inferredFromCwd) candidates.push(inferredFromCwd);
-      candidates.push(procCwd);
+      if (inferredFromCwd) {
+        const canonCwdRoot = canonicalizePath(inferredFromCwd);
+        if (canonCwdRoot && !fallbackRoots.includes(canonCwdRoot)) {
+          fallbackRoots.push(canonCwdRoot);
+        }
+      }
     }
-    return [...new Set(candidates.map((c) => canonicalizePath(c)).filter(Boolean))];
+
+    const authoritative = [
+      ...(explicitProjectPath ? [explicitProjectPath] : []),
+      ...uniqueArgHints,
+      ...upstreamRoots,
+    ];
+    return {
+      explicitProjectPath,
+      argHints: uniqueArgHints,
+      upstreamRoots,
+      fallbackRoots,
+      authoritative: [...new Set(authoritative)],
+      hasAuthoritative: authoritative.length > 0,
+    };
   }
 
-  _selectProjectRoot(toolDef, rawArgs) {
-    if (typeof rawArgs?.projectPath === 'string' && rawArgs.projectPath.trim()) {
-      return canonicalizePath(rawArgs.projectPath.trim());
+  _selectProjectRoot(toolDef, rawArgs, resolved = this._resolveProjectCandidates(toolDef, rawArgs)) {
+    const freshOpen = this._getFreshOpenProjects();
+    if (resolved.explicitProjectPath) {
+      const matched = freshOpen.length > 0
+        ? matchOpenProjectRoot(freshOpen, [resolved.explicitProjectPath])
+        : '';
+      return matched ? resolveRawOpenProjectPath(freshOpen, matched) : resolved.explicitProjectPath;
     }
 
-    const candidates = this._collectCandidatePaths(toolDef, rawArgs);
-    if (this.knownOpenProjects.length > 0) {
-      const matched = matchOpenProjectRoot(this.knownOpenProjects, candidates);
-      if (matched) return matched;
+    if (resolved.hasAuthoritative) {
+      if (freshOpen.length > 0) {
+        const matched = matchOpenProjectRoot(freshOpen, resolved.authoritative);
+        if (matched) return resolveRawOpenProjectPath(freshOpen, matched);
+      }
+      if (resolved.argHints.length > 0) {
+        return inferProjectRootFromPath(resolved.argHints[0]) || resolved.argHints[0];
+      }
+      if (resolved.upstreamRoots.length > 0) {
+        return inferProjectRootFromPath(resolved.upstreamRoots[0]) || resolved.upstreamRoots[0];
+      }
     }
 
-    // Prefer inferred project root from explicit file paths first
-    const argHints = toolDef.extractPathHints ? toolDef.extractPathHints(rawArgs) : [];
-    for (const h of argHints) {
-      const inferred = inferProjectRootFromPath(h);
-      if (inferred) return inferred;
-    }
-
-    // Next: upstream MCP roots or hook-recorded workspace root
-    if (this.upstreamRoots.length > 0) {
-      return inferProjectRootFromPath(this.upstreamRoots[0]) || this.upstreamRoots[0];
-    }
-    const wsHint = loadActiveWorkspaceHint(this.dataDir);
-    if (wsHint.workspacePaths.length > 0) {
-      return inferProjectRootFromPath(wsHint.workspacePaths[0]) || canonicalizePath(wsHint.workspacePaths[0]);
-    }
-    if (wsHint.cwd) {
-      return inferProjectRootFromPath(wsHint.cwd) || canonicalizePath(wsHint.cwd);
-    }
-    const procCwd = process.cwd();
-    if (procCwd && procCwd !== '/' && procCwd !== homedir()) {
-      return inferProjectRootFromPath(procCwd) || canonicalizePath(procCwd);
+    // Multi-session-safe fallback: never silently omit projectPath when fallbackRoots exist,
+    // otherwise IDEA with 1 open project would silently execute against the wrong project.
+    if (resolved.fallbackRoots.length > 0) {
+      if (freshOpen.length > 0) {
+        const matchedOpen = matchOpenProjectRoots(freshOpen, resolved.fallbackRoots);
+        if (matchedOpen.length === 1) {
+          return resolveRawOpenProjectPath(freshOpen, matchedOpen[0]);
+        }
+        if (resolved.fallbackRoots.length === 1) {
+          return resolved.fallbackRoots[0];
+        }
+        return this._getProbeSentinelPath();
+      }
+      if (resolved.fallbackRoots.length === 1) {
+        return resolved.fallbackRoots[0];
+      }
+      // Multiple active JVM workspaces without fresh openProjects: probe IDEA to fetch current OpenProjects
+      return this._getProbeSentinelPath();
     }
     return '';
   }
@@ -177,6 +249,16 @@ export class IdeaBridgeRouter {
       };
     }
 
+    if (toolDef.validateArgs) {
+      const validationErr = toolDef.validateArgs(rawArgs || {});
+      if (validationErr) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `[agy-idea] ${validationErr}` }],
+        };
+      }
+    }
+
     let client = await this.ensureIdeaClient();
     if (!client) {
       const disabledPlugins = findDisabledMcpPlugins(this.env);
@@ -197,11 +279,9 @@ export class IdeaBridgeRouter {
       };
     }
 
-    const executeWithRoot = async (activeClient, projectRoot) => {
+    const executeWithRoot = async (activeClient, projectRoot, { probeFirstOnBatch = false } = {}) => {
       const steps = toolDef.buildSteps(rawArgs || {}, projectRoot);
-      const stepResults = [];
-
-      for (const step of steps) {
+      const runOneStep = async (step) => {
         assertUpstreamToolAllowed(step.tool);
         const callArgs = { ...step.args };
         if (projectRoot && !callArgs.projectPath) {
@@ -212,20 +292,72 @@ export class IdeaBridgeRouter {
           ? Math.max(callArgs.timeout + 5_000, 10_000)
           : defaultTimeoutMs;
         const res = await activeClient.callTool(step.tool, callArgs, timeoutMs);
-        stepResults.push({ tool: step.tool, res });
-        if (res?.isError) {
-          return { failedStep: res, stepResults };
+        return { step, tool: step.tool, res };
+      };
+
+      const isBatchExecution = Boolean(
+        toolDef.batchable && (steps.length > 1 || steps[0]?.meta?.isBatch === true),
+      );
+      if (isBatchExecution) {
+        const runBatchStep = async (step) => {
+          try {
+            return await runOneStep(step);
+          } catch (err) {
+            if (isRecoverableConnectionError(err)) {
+              throw err;
+            }
+            return {
+              step,
+              tool: step.tool,
+              res: {
+                isError: true,
+                content: [{ type: 'text', text: err?.message || `Upstream ${step.tool} call failed` }],
+              },
+            };
+          }
+        };
+
+        let stepResults;
+        if (probeFirstOnBatch && steps.length > 1) {
+          const first = await runBatchStep(steps[0]);
+          if (first.res?.isError && isNoSuitableProjectError(first.res)) {
+            return { failedStep: first.res, stepResults: [first] };
+          }
+          const rest = await runWithConcurrency(steps.slice(1), BATCH_CONCURRENCY, runBatchStep);
+          stepResults = [first, ...rest];
+        } else {
+          stepResults = await runWithConcurrency(steps, BATCH_CONCURRENCY, runBatchStep);
+        }
+        const projectErrStep = stepResults.find((item) => item.res?.isError && isNoSuitableProjectError(item.res));
+        if (projectErrStep) {
+          return { failedStep: projectErrStep.res, stepResults };
+        }
+        return { failedStep: null, stepResults };
+      }
+
+      const stepResults = [];
+      for (const step of steps) {
+        const entry = await runOneStep(step);
+        stepResults.push(entry);
+        if (entry.res?.isError) {
+          return { failedStep: entry.res, stepResults };
         }
       }
       return { failedStep: null, stepResults };
     };
 
-    const initialRoot = this._selectProjectRoot(toolDef, rawArgs);
+    const probeSentinel = this._getProbeSentinelPath();
+    const initialResolved = this._resolveProjectCandidates(toolDef, rawArgs);
+    const initialRoot = this._selectProjectRoot(toolDef, rawArgs, initialResolved);
+    const probeFirstOnBatch =
+      !initialRoot
+      || initialRoot === probeSentinel
+      || (!initialResolved.explicitProjectPath && this._getFreshOpenProjects().length === 0);
     const plannedSteps = toolDef.buildSteps(rawArgs || {}, initialRoot);
     const canReplayOnDisconnect = plannedSteps.every((s) => !NON_IDEMPOTENT_UPSTREAM_TOOLS.has(s.tool));
     let outcome;
     try {
-      outcome = await executeWithRoot(client, initialRoot);
+      outcome = await executeWithRoot(client, initialRoot, { probeFirstOnBatch });
     } catch (connErr) {
       if (!isRecoverableConnectionError(connErr)) {
         return {
@@ -233,8 +365,9 @@ export class IdeaBridgeRouter {
           content: [{ type: 'text', text: `[agy-idea] IDEA MCP call failed: ${connErr.message}` }],
         };
       }
-      // Connection dropped or IDEA changed port — reset client; only replay idempotent read/analysis tools
+      // Connection dropped or IDEA changed port — reset client and open-project cache; only replay idempotent tools
       this.client = null;
+      this._setKnownOpenProjects([]);
       if (!canReplayOnDisconnect && connErr.code !== 'ECONNREFUSED') {
         return {
           isError: true,
@@ -259,7 +392,7 @@ export class IdeaBridgeRouter {
         };
       }
       try {
-        outcome = await executeWithRoot(client, initialRoot);
+        outcome = await executeWithRoot(client, initialRoot, { probeFirstOnBatch });
       } catch (retryErr) {
         return {
           isError: true,
@@ -268,41 +401,105 @@ export class IdeaBridgeRouter {
       }
     }
 
-    // Self-healing retry when multiple projects or nested module roots cause noSuitableProjectError
+    // Self-healing retry when multiple projects, symlinks, or nested module roots cause noSuitableProjectError
     if (outcome.failedStep && isNoSuitableProjectError(outcome.failedStep)) {
       const openProjects = extractOpenProjectsFromError(outcome.failedStep);
+      this._setKnownOpenProjects(openProjects);
       if (openProjects.length > 0) {
-        this.knownOpenProjects = openProjects;
-        const candidates = this._collectCandidatePaths(toolDef, rawArgs);
-        const matchedRoot = matchOpenProjectRoot(openProjects, candidates);
-        if (matchedRoot && matchedRoot !== initialRoot) {
+        const resolved = this._resolveProjectCandidates(toolDef, rawArgs);
+        let matchedCanon = '';
+        let ambiguousMatches = [];
+
+        if (resolved.hasAuthoritative) {
+          matchedCanon = matchOpenProjectRoot(openProjects, resolved.authoritative);
+        } else if (resolved.fallbackRoots.length > 0) {
+          const fallbackMatches = matchOpenProjectRoots(openProjects, resolved.fallbackRoots);
+          if (fallbackMatches.length === 1) {
+            matchedCanon = fallbackMatches[0];
+          } else if (fallbackMatches.length > 1) {
+            ambiguousMatches = fallbackMatches;
+          }
+        }
+
+        const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
+        if (targetProjectPath && targetProjectPath !== initialRoot) {
           try {
-            outcome = await executeWithRoot(client, matchedRoot);
+            outcome = await executeWithRoot(client, targetProjectPath, { probeFirstOnBatch: false });
           } catch (err) {
             return {
               isError: true,
               content: [{ type: 'text', text: `[agy-idea] IDEA MCP retry failed: ${err.message}` }],
             };
           }
-        } else if (!matchedRoot) {
+        } else if (ambiguousMatches.length > 1) {
           return {
             isError: true,
             content: [
               {
                 type: 'text',
                 text:
-                  `[agy-idea] Current workspace is not open in IntelliJ IDEA. `
+                  `[agy-idea] Multiple active workspaces match open IntelliJ IDEA projects `
+                  + `(matched: ${ambiguousMatches.join(', ')}). `
+                  + `Pass explicit \`projectPath\` to avoid querying the wrong project. `
+                  + `Currently open IDEA project(s): ${openProjects.join(', ')}.`,
+              },
+            ],
+          };
+        } else if (!targetProjectPath) {
+          if (resolved.hasAuthoritative) {
+            const sourceLabel = resolved.explicitProjectPath
+              ? 'projectPath'
+              : (resolved.argHints.length > 0 ? 'file arguments' : 'workspace roots');
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `[agy-idea] Target workspace is not open in IntelliJ IDEA `
+                    + `(resolved candidate(s) from ${sourceLabel}: ${resolved.authoritative.join(', ')}). `
+                    + `Currently open IDEA project(s): ${openProjects.join(', ')}. `
+                    + `Open this project in IDEA or pass explicit \`projectPath\`.`,
+                },
+              ],
+            };
+          }
+          const fallbackNote = resolved.fallbackRoots.length > 0
+            ? `fallback candidate(s): ${resolved.fallbackRoots.join(', ')}`
+            : 'no active JVM workspace hint recorded';
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text:
+                  `[agy-idea] Could not auto-determine target IntelliJ IDEA project `
+                  + `(no explicit \`projectPath\` or workspace roots; ${fallbackNote}). `
                   + `Currently open IDEA project(s): ${openProjects.join(', ')}. `
-                  + `Open this project in IDEA or pass explicit \`projectPath\`.`,
+                  + `Pass explicit \`projectPath\` and retry.`,
               },
             ],
           };
         }
+      } else if (initialRoot === probeSentinel) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: '[agy-idea] No open IntelliJ IDEA project found. Open the project in IDEA or pass explicit `projectPath`.',
+            },
+          ],
+        };
       }
     }
 
     if (outcome.failedStep) {
       return outcome.failedStep;
+    }
+
+    if (toolDef.formatResult) {
+      return toolDef.formatResult(outcome.stepResults, rawArgs || {});
     }
 
     if (outcome.stepResults.length === 1) {

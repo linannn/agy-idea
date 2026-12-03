@@ -64,6 +64,7 @@ export class StreamableHttpClient {
     this.serverCapabilities = null;
     this.initialized = false;
     this._nextId = 1;
+    this._sessionEpoch = 0;
     this._connectingPromise = null;
   }
 
@@ -91,10 +92,11 @@ export class StreamableHttpClient {
         }
         this.serverInfo = initRes?.serverInfo || {};
         this.serverCapabilities = initRes?.capabilities || {};
-        this.initialized = true;
 
-        // Fire notifications/initialized per MCP spec
+        // Fire notifications/initialized per MCP spec before marking initialized so concurrent callers await _connectingPromise
         await this._sendNotification('notifications/initialized', {}, Math.max(timeoutMs, 500));
+        this._sessionEpoch++;
+        this.initialized = true;
         return this.serverInfo;
       } catch (err) {
         this.initialized = false;
@@ -170,7 +172,7 @@ export class StreamableHttpClient {
     if (this.sessionId) {
       headers['mcp-session-id'] = this.sessionId;
     }
-    if (this.initialized && this.protocolVersion) {
+    if (this.protocolVersion) {
       headers['mcp-protocol-version'] = this.protocolVersion;
     }
 
@@ -212,18 +214,23 @@ export class StreamableHttpClient {
   }
 
   async _sendRpcRequest(method, params = {}, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, { allowSessionRetry = true } = {}) {
+    const usedEpoch = this._sessionEpoch;
+    const usedSessionId = this.sessionId;
     try {
       return await this._sendRpcRequestOnce(method, params, timeoutMs);
     } catch (err) {
-      // Per MCP Streamable HTTP spec, HTTP 404 (or 400 invalid session) indicates expired session on IDE restart
+      // Per MCP Streamable HTTP spec, HTTP 404 (or 400 invalid session) indicates expired session on IDE restart.
+      // Guard reset so concurrent 404s coalesce onto one reconnect instead of clobbering a freshly recovered session.
       if (
         allowSessionRetry
         && err instanceof McpHttpStatusError
         && (err.statusCode === 404 || (err.statusCode === 400 && /session/i.test(err.bodyText)))
       ) {
-        this.initialized = false;
-        this.sessionId = null;
-        await this.connect();
+        if (!this._connectingPromise && this._sessionEpoch === usedEpoch && this.sessionId === usedSessionId) {
+          this.initialized = false;
+          this.sessionId = null;
+        }
+        await this.connect(Math.min(Math.max(timeoutMs, 1_500), 3_000));
         return this._sendRpcRequestOnce(method, params, timeoutMs);
       }
       throw err;

@@ -28,9 +28,9 @@ IntelliJ IDEA 2026.2+ 原生内置了 MCP Server（IDEA Ultimate 实测暴露多
 
 **Agy IDEA** 以 **零外部运行时依赖的纯后台 Node.js (>=20) 插件** 一次性解决以上全部问题：
 
-- **动态端口发现 + 多工程自动路由 + 离线静默休眠**：自动解析 JetBrains `options/mcpServer.xml` 并在 `<300ms` 内并发探测活跃 `/stream` 端口；自动注入 `projectPath`、自愈匹配多窗口 `OpenProjects`；内置 `disabled_plugins.txt` 禁用诊断；未开 IDEA 时静默休眠绝不报错。
-- **实测节省 94%+ Schema Token + 路径双向兼容**：将 56 个原始工具（~31.2K Token）精炼为 **8 个语义级 PSI 工具（总计 ~1.8K Token；其中 3 个高频工具常驻 Eager 约 ~0.7K Token，其余 5 个默认 Lazy 懒加载）**，**自动将模型习惯传入的工作区绝对路径转换为 IDEA 要求的工程相对路径**，永久拉黑冲突写文件/终端工具。
-- **独立语义的二方包/JDK 反编译（`idea_read_decompiled`）**：配合 `idea_search_symbol(include_external: true)` 一键直读 Maven/Gradle 依赖包 `.jar!/xxx.class` 与 JDK `jrt://` / `src.zip!/` 源码，告别盲猜底层实现。
+- **动态端口发现 + 多会话安全路由 + 离线静默休眠**：自动解析 JetBrains `options/mcpServer.xml` 并在 `<300ms` 内并发探测活跃 `/stream` 端口；按会话隔离记录 JVM 工作区提示（避免并发非 JVM 仓库污染与多工程静默串库）；自动注入 `projectPath`、自愈匹配多窗口 `OpenProjects`；内置 `disabled_plugins.txt` 禁用诊断；未开 IDEA 时静默休眠绝不报错。
+- **实测节省 93%+ Schema Token + 批量执行 + 路径双向兼容**：将 56 个原始工具（~31.2K Token）精炼为 **8 个语义级 PSI 工具（总计 ~2.0K Token；其中 4 个高频工具常驻 Eager 约 ~1.0K Token，其余 4 个默认 Lazy 懒加载）**，支持单次调用并发批量查符号（`queries`）与读依赖（`files`）以压缩串行审核耗时，**自动将模型习惯传入的工作区绝对路径转换为 IDEA 要求的工程相对路径**，永久拉黑冲突写文件/终端工具。
+- **独立语义的二方包源码/反编译读取（`idea_read_decompiled`）**：配合 `idea_search_symbol(include_external: true)` 一键直读 Maven/Gradle 依赖包 `*-sources.jar!/.../*.java|*.kt`、`.jar!/xxx.class` 反编译与 JDK `jrt://` / `src.zip!/` 源码，并在网关层修复 IDEA 原生头尾截断，提供精确顺序 `offset`/`limit` 分页。
 - **330ms 无感编译红线守门员（`PostToolUse` + `Stop` Hooks）**：自动追踪原生编辑、`agy-fast` `apply_edits` 及 `idea_rename_symbol` 修改的 `.java` / `.kt` / `.kts` / `.scala` / `.groovy` 文件，准备收工时若该工程已在 IDEA 打开，后台仅花 **~330ms** 调 IDEA 内存编译器查错（省掉 40 秒 `mvn compile`），发现红线自动打回给 Agent 当场修干净再交卷。
 
 ---
@@ -75,15 +75,15 @@ npm run install-plugin
 
 ## 精选暴露的 MCP 工具
 
-### 日常默认开启的核心工具（8 个：3 Eager + 5 Lazy）
+### 日常默认开启的核心工具（8 个：4 Eager + 4 Lazy）
 
 | 暴露工具名 | 加载方式 | 映射 IDEA 底层工具 | 核心用途 |
 | --- | --- | --- | --- |
 | `idea_diagnostics` | Eager | `lint_files` | 毫秒级复用 IDEA 内存 PSI 编译器查错，替代缓慢的 `mvn compile` |
-| `idea_read_decompiled` | Eager | `read_file` | 专用于读取 `jar://`、`jrt://`、`src.zip!/`、`.jar!/pkg/Foo.class` 二方包与 JDK 反编译源码 |
-| `idea_search_symbol` | Eager | `search_symbol` | IDEA 符号索引检索（传 `include_external: true` 可定位依赖包与 JDK 类路径） |
+| `idea_read_decompiled` | Eager | `read_file` | 读取 `*-sources.jar!/.../*.java|*.kt`、`jar://`、`jrt://`、`.jar!/pkg/Foo.class` 依赖源码与反编译，支持精确顺序分页和 `files` 批量读 |
+| `idea_search_symbol` | Eager | `search_symbol` | IDEA 符号索引检索（支持 `queries` 批量查；`include_external: true` 定位依赖包与 JDK 路径） |
+| `idea_call_hierarchy` | Eager | `analyze_calls` | 真实 PSI 调用树分析，精准穿透接口实现类、多态重写、构造器与外部依赖 JAR |
 | `idea_symbol_info` | Lazy | `get_symbol_info` | 查询指定 1-based 行列符号的精确泛型推导、重载签名与 Javadoc/KDoc |
-| `idea_call_hierarchy` | Lazy | `analyze_calls` | 真实 PSI 调用树分析，精准穿透接口实现类、多态重写与构造器调用 |
 | `idea_rename_symbol` | Lazy | `rename_refactoring` | 跨模块安全的 PSI 级重命名重构（自动同步所有调用点、重写与 `import`） |
 | `idea_execute_run` | Lazy | `execute_run_configuration` | 按配置名运行，或传 `filePath + line` 单跑某一个 JUnit `@Test` 方法并拿回控制台输出 |
 | `idea_build_project` | Lazy | `build_project` | 仅在需要触发 Lombok / MapStruct / QueryDSL 等编译期代码生成或跨模块增量编译时调用 |
@@ -123,7 +123,7 @@ npm run install-plugin
 ## 开发与验证
 
 ```bash
-npm test              # 运行 9 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
+npm test              # 运行 13 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
 npm run validate      # 执行 `agy plugin validate --strict .`
 npm run install-plugin
 ```

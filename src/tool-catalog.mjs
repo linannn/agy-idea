@@ -25,8 +25,300 @@ export const BLOCKED_UPSTREAM_TOOLS = new Set([
 
 const PROJECT_PATH_PROP = {
   type: 'string',
-  description: 'Optional IntelliJ project root path. Auto-inferred from workspace or file path when omitted.',
+  description: 'IntelliJ project root path. Pass explicitly whenever known (especially in Hub / multi-session or multi-project IDEA).',
 };
+
+export const DEFAULT_SINGLE_READ_LIMIT = 800;
+export const DEFAULT_BATCH_READ_LIMIT = 250;
+export const MAX_SEQUENTIAL_READ_LIMIT = 2500;
+export const MAX_BATCH_READ_FILES = 10;
+export const MAX_BATCH_SEARCH_QUERIES = 15;
+const SINGLE_READ_MAX_CHARS = 46_000;
+const BATCH_READ_MAX_CHARS = 42_000;
+const BATCH_SEARCH_MAX_CHARS = 32_000;
+
+function extractToolText(res) {
+  if (!res || !Array.isArray(res.content)) return '';
+  return res.content
+    .filter((item) => item?.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text)
+    .join('\n');
+}
+
+/**
+ * Converts IntelliJ IDEA's head+tail truncated `read_file` output (`L<n>: ...`) into an exact
+ * sequential slice starting at `requestedOffset` with accurate total-line and `nextOffset` metadata.
+ */
+export function sliceIdeaNumberedReadResult(
+  rawText,
+  { requestedLimit = DEFAULT_SINGLE_READ_LIMIT, maxChars = SINGLE_READ_MAX_CHARS } = {},
+) {
+  if (typeof rawText !== 'string' || !rawText) {
+    return {
+      text: rawText || '',
+      isNumbered: false,
+      shownStart: 0,
+      shownEnd: 0,
+      totalLines: 0,
+      reachedEof: true,
+      hitCharBudget: false,
+      sawUpstreamTruncation: false,
+    };
+  }
+
+  const normalized = rawText.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  const firstMatch = /^L(\d+):/.exec(lines[0] || '');
+  if (!firstMatch) {
+    if (maxChars > 0 && normalized.length > maxChars) {
+      return {
+        text: `${normalized.slice(0, maxChars)}\n[agy-idea] Output truncated at ${maxChars} chars.`,
+        isNumbered: false,
+        shownStart: 0,
+        shownEnd: 0,
+        totalLines: 0,
+        reachedEof: false,
+        hitCharBudget: true,
+        sawUpstreamTruncation: false,
+      };
+    }
+    return {
+      text: rawText,
+      isNumbered: false,
+      shownStart: 0,
+      shownEnd: 0,
+      totalLines: 0,
+      reachedEof: true,
+      hitCharBudget: false,
+      sawUpstreamTruncation: false,
+    };
+  }
+
+  const firstLine = Number(firstMatch[1]);
+  let lastLineNum = firstLine;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^L(\d+):/.exec(lines[i]);
+    if (m) {
+      lastLineNum = Number(m[1]);
+      break;
+    }
+  }
+
+  const headLines = [];
+  let expectedLine = firstLine;
+  let sawUpstreamTruncation = false;
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^L(\d+):/.exec(lines[i]);
+    if (!m || Number(m[1]) !== expectedLine) {
+      sawUpstreamTruncation = true;
+      break;
+    }
+    headLines.push(lines[i]);
+    expectedLine++;
+  }
+
+  const effectiveLimit = Number.isInteger(requestedLimit) && requestedLimit > 0
+    ? requestedLimit
+    : headLines.length;
+  const lineCap = Math.min(headLines.length, effectiveLimit);
+  const kept = [];
+  let usedChars = 0;
+  let hitCharBudget = false;
+  let singleLineTruncated = false;
+
+  for (let i = 0; i < lineCap; i++) {
+    const line = headLines[i];
+    const added = kept.length === 0 ? line.length : line.length + 1;
+    if (maxChars > 0 && usedChars + added > maxChars) {
+      if (kept.length === 0) {
+        const cutLen = Math.max(200, maxChars);
+        kept.push(`${line.slice(0, cutLen)} ...[line truncated]`);
+        singleLineTruncated = true;
+      }
+      hitCharBudget = true;
+      break;
+    }
+    kept.push(line);
+    usedChars += added;
+  }
+
+  const shownStart = firstLine;
+  const shownEnd = shownStart + kept.length - 1;
+  const totalLines = Math.max(lastLineNum, shownEnd);
+  const remaining = Math.max(0, totalLines - shownEnd);
+  const reachedEof = remaining === 0 && !singleLineTruncated;
+  const budgetNote = hitCharBudget ? ' (char budget reached)' : '';
+  let footer;
+  if (remaining === 0) {
+    footer = singleLineTruncated
+      ? `[agy-idea] Lines ${shownStart}-${shownEnd} of ${totalLines} (EOF; line truncated at char budget).`
+      : `[agy-idea] Lines ${shownStart}-${shownEnd} of ${totalLines} (EOF).`;
+  } else {
+    footer = `[agy-idea] Lines ${shownStart}-${shownEnd} of ${totalLines}${budgetNote}; ${remaining} more lines, pass offset=${shownEnd + 1} to continue.`;
+  }
+
+  return {
+    text: `${kept.join('\n')}\n${footer}`,
+    isNumbered: true,
+    shownStart,
+    shownEnd,
+    totalLines,
+    reachedEof,
+    hitCharBudget,
+    sawUpstreamTruncation,
+  };
+}
+
+function computeWaterFillingCap(sizes, totalBudget) {
+  const sum = sizes.reduce((acc, s) => acc + s, 0);
+  if (sum <= totalBudget) return Infinity;
+  const sorted = [...sizes].sort((a, b) => a - b);
+  let remainingBudget = totalBudget;
+  let remainingCount = sorted.length;
+  for (const s of sorted) {
+    const fair = Math.floor(remainingBudget / remainingCount);
+    if (s <= fair) {
+      remainingBudget -= s;
+      remainingCount--;
+    } else {
+      return Math.max(1_500, fair);
+    }
+  }
+  return Infinity;
+}
+
+function computeUpstreamReadLimit(requestedLimit) {
+  // IDEA's upstream read_file applies head(limit/2) + tail(limit/2) truncation whenever remaining lines > limit.
+  // Requesting >= 2*requestedLimit + 4 (capped at IDEA's 5000 max) guarantees the sequential head covers requestedLimit.
+  return Math.min(5_000, Math.max(requestedLimit * 2 + 4, 2_000));
+}
+
+function extractReadEntries(args) {
+  const rawList = [];
+  const topPath = String(args?.file_path ?? args?.filePath ?? '').trim();
+  if (topPath) {
+    rawList.push({
+      rawPath: topPath,
+      offset: args?.offset,
+      limit: args?.limit,
+    });
+  }
+  let validFilesCount = 0;
+  if (Array.isArray(args?.files)) {
+    for (const item of args.files) {
+      if (!item || typeof item !== 'object') continue;
+      const rawPath = String(item.file_path ?? item.filePath ?? '').trim();
+      if (!rawPath) continue;
+      validFilesCount++;
+      rawList.push({
+        rawPath,
+        offset: item.offset,
+        limit: item.limit,
+      });
+    }
+  }
+  const isBatch = validFilesCount > 0 || rawList.length > 1;
+  const defaultLimit = isBatch ? DEFAULT_BATCH_READ_LIMIT : DEFAULT_SINGLE_READ_LIMIT;
+  const entries = rawList.slice(0, MAX_BATCH_READ_FILES).map((item) => ({
+    rawPath: item.rawPath,
+    offset: Number.isInteger(item.offset) ? Math.max(1, item.offset) : 1,
+    limit: Number.isInteger(item.limit) && item.limit > 0
+      ? Math.min(item.limit, MAX_SEQUENTIAL_READ_LIMIT)
+      : defaultLimit,
+  }));
+  return {
+    isBatch,
+    entries,
+    droppedCount: Math.max(0, rawList.length - entries.length),
+  };
+}
+
+function extractSearchQueries(args) {
+  const rawList = [];
+  if (typeof args?.q === 'string' && args.q.trim()) {
+    rawList.push(args.q.trim());
+  }
+  let validQueriesCount = 0;
+  if (Array.isArray(args?.queries)) {
+    for (const q of args.queries) {
+      if (typeof q === 'string' && q.trim()) {
+        validQueriesCount++;
+        rawList.push(q.trim());
+      }
+    }
+  }
+  const unique = [...new Set(rawList)];
+  const capped = unique.slice(0, MAX_BATCH_SEARCH_QUERIES);
+  return {
+    isBatch: validQueriesCount > 0 || capped.length > 1,
+    queries: capped,
+    droppedCount: Math.max(0, unique.length - capped.length),
+  };
+}
+
+function trimBatchSearchPayload(payload, maxChars) {
+  let serialized = JSON.stringify(payload);
+  if (serialized.length <= maxChars) return { payload, serialized };
+
+  const cloned = {
+    results: payload.results.map((r) => (Array.isArray(r.items) ? { ...r, items: [...r.items] } : { ...r })),
+    truncated: true,
+  };
+  if (payload.droppedQueries) cloned.droppedQueries = payload.droppedQueries;
+
+  // Phase 1: shrink largest items arrays quickly down to 1 item each
+  while ((serialized = JSON.stringify(cloned)).length > maxChars) {
+    let largestIdx = -1;
+    let largestLen = 1;
+    for (let i = 0; i < cloned.results.length; i++) {
+      const len = Array.isArray(cloned.results[i].items) ? cloned.results[i].items.length : 0;
+      if (len > largestLen) {
+        largestLen = len;
+        largestIdx = i;
+      }
+    }
+    if (largestIdx === -1) break;
+    const dropBatch = serialized.length > maxChars * 1.5
+      ? Math.max(1, Math.ceil((largestLen - 1) / 3))
+      : 1;
+    cloned.results[largestIdx].items.length = Math.max(1, largestLen - dropBatch);
+    cloned.results[largestIdx].more = true;
+  }
+
+  // Phase 2: cap oversized raw/error strings if still over budget
+  if (serialized.length > maxChars && cloned.results.length > 0) {
+    const fieldCap = Math.max(200, Math.floor((maxChars * 0.7) / cloned.results.length));
+    for (const entry of cloned.results) {
+      if (typeof entry.raw === 'string' && entry.raw.length > fieldCap) {
+        entry.raw = `${entry.raw.slice(0, fieldCap)}...[truncated]`;
+      }
+      if (typeof entry.error === 'string' && entry.error.length > fieldCap) {
+        entry.error = `${entry.error.slice(0, fieldCap)}...[truncated]`;
+      }
+    }
+    serialized = JSON.stringify(cloned);
+  }
+
+  // Phase 3: drop remaining single items or trailing results as last resort to enforce hard char cap
+  for (let i = cloned.results.length - 1; i >= 0 && serialized.length > maxChars; i--) {
+    if (Array.isArray(cloned.results[i].items) && cloned.results[i].items.length > 0) {
+      cloned.results[i].items = [];
+      cloned.results[i].more = true;
+      serialized = JSON.stringify(cloned);
+    }
+  }
+  while (cloned.results.length > 1 && serialized.length > maxChars) {
+    cloned.results.pop();
+    cloned.droppedQueries = (cloned.droppedQueries || 0) + 1;
+    serialized = JSON.stringify(cloned);
+  }
+
+  return { payload: cloned, serialized };
+}
 
 function cleanUndefined(obj) {
   const out = {};
@@ -96,14 +388,16 @@ export const CORE_TOOL_DEFINITIONS = [
   {
     name: 'idea_read_decompiled',
     upstreamTool: 'read_file',
+    batchable: true,
     description:
-      'Read Fernflower-decompiled Java/Kotlin bytecode from external JARs or JDK modules (`jar://...`, `jrt://...`, or `/path/to/lib.jar!/pkg/Foo.class` returned by `idea_search_symbol`). Do NOT use for local workspace files — use native `read_file` instead.',
+      'Read external library sources (`*-sources.jar!/.../*.java|*.kt`) or Fernflower-decompiled bytecode (`.jar!/pkg/Foo.class`, `jar://`, `jrt://`) from open IDEA project dependencies and JDK. Supports batch `files` and exact sequential `offset`/`limit` slicing. Do NOT use for local workspace files (use native `read_file`) or JARs outside the open project dependencies (use `javap`/`jar`).',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: {
           type: 'string',
-          description: 'Archive/JDK virtual path (`jar://...`, `jrt://...`, or `/path/to/foo.jar!/pkg/Bar.class`).',
+          description:
+            'Single archive/JDK virtual path (`jar://...`, `jrt://...`, `...-sources.jar!/pkg/Foo.java`, or `/path/lib.jar!/pkg/Bar.class`). Use `files` to read multiple entries in one call.',
         },
         offset: {
           type: 'integer',
@@ -111,34 +405,129 @@ export const CORE_TOOL_DEFINITIONS = [
         },
         limit: {
           type: 'integer',
-          description: 'Maximum number of lines to read.',
+          description: 'Exact max sequential lines to return (default: 800 single / 250 per batch entry; max: 2500).',
+        },
+        files: {
+          type: 'array',
+          description: 'Batch read list (up to 10 entries) executed concurrently in one call.',
+          items: {
+            type: 'object',
+            properties: {
+              file_path: { type: 'string' },
+              offset: { type: 'integer' },
+              limit: { type: 'integer' },
+            },
+            required: ['file_path'],
+          },
         },
         projectPath: PROJECT_PATH_PROP,
       },
-      required: ['file_path'],
+    },
+    validateArgs(args) {
+      const { entries } = extractReadEntries(args);
+      if (entries.length === 0) {
+        return 'idea_read_decompiled requires non-empty `file_path` or `files`.';
+      }
+      return '';
     },
     extractPathHints(args) {
-      const p = args?.file_path || args?.filePath;
-      return typeof p === 'string' && !isVirtualIdePath(p) ? [p] : [];
+      const { entries } = extractReadEntries(args);
+      return entries.map((e) => e.rawPath).filter((p) => !isVirtualIdePath(p));
     },
     buildSteps(args, projectRoot) {
-      const rawPath = String(args?.file_path || args?.filePath || '').trim();
-      const normalizedPath = isVirtualIdePath(rawPath)
-        ? rawPath
-        : toProjectRelativePath(projectRoot, rawPath);
-      const offsetVal = Number.isInteger(args?.offset)
-        ? Math.max(1, args.offset)
-        : undefined;
-      return [
-        {
+      const { isBatch, entries } = extractReadEntries(args);
+      return entries.map((entry) => {
+        const normalizedPath = isVirtualIdePath(entry.rawPath)
+          ? entry.rawPath
+          : toProjectRelativePath(projectRoot, entry.rawPath);
+        return {
           tool: 'read_file',
+          meta: {
+            filePath: entry.rawPath,
+            requestedOffset: entry.offset,
+            requestedLimit: entry.limit,
+            isBatch,
+          },
           args: cleanUndefined({
             file_path: normalizedPath,
-            offset: offsetVal,
-            limit: Number.isInteger(args?.limit) ? args.limit : undefined,
+            offset: entry.offset,
+            limit: computeUpstreamReadLimit(entry.limit),
           }),
-        },
-      ];
+        };
+      });
+    },
+    formatResult(stepResults, rawArgs) {
+      const parsedArgs = extractReadEntries(rawArgs);
+      const isBatch = parsedArgs.isBatch || stepResults.length > 1 || stepResults[0]?.step?.meta?.isBatch === true;
+      if (!isBatch && stepResults.length === 1) {
+        const { step, res } = stepResults[0];
+        if (res?.isError) return res;
+        const rawText = extractToolText(res);
+        const sliced = sliceIdeaNumberedReadResult(rawText, {
+          requestedLimit: step?.meta?.requestedLimit ?? DEFAULT_SINGLE_READ_LIMIT,
+          maxChars: SINGLE_READ_MAX_CHARS,
+        });
+        if (!sliced.isNumbered && !sliced.hitCharBudget) {
+          return res;
+        }
+        return {
+          content: [{ type: 'text', text: sliced.text }],
+        };
+      }
+
+      const preSliced = stepResults.map(({ step, res }) => {
+        const rawText = extractToolText(res);
+        if (res?.isError) {
+          return {
+            filePath: step?.meta?.filePath || step?.args?.file_path || '',
+            isError: true,
+            text: rawText || 'read_file failed',
+            rawText,
+            requestedLimit: step?.meta?.requestedLimit ?? DEFAULT_BATCH_READ_LIMIT,
+          };
+        }
+        const initial = sliceIdeaNumberedReadResult(rawText, {
+          requestedLimit: step?.meta?.requestedLimit ?? DEFAULT_BATCH_READ_LIMIT,
+          maxChars: SINGLE_READ_MAX_CHARS,
+        });
+        return {
+          filePath: step?.meta?.filePath || step?.args?.file_path || '',
+          isError: false,
+          text: initial.text,
+          rawText,
+          requestedLimit: step?.meta?.requestedLimit ?? DEFAULT_BATCH_READ_LIMIT,
+        };
+      });
+
+      const okItems = preSliced.filter((item) => !item.isError);
+      const perItemCap = okItems.length > 0
+        ? computeWaterFillingCap(okItems.map((i) => i.text.length), BATCH_READ_MAX_CHARS)
+        : Infinity;
+
+      const total = preSliced.length;
+      const sections = preSliced.map((item, idx) => {
+        if (item.isError) {
+          return `=== [${idx + 1}/${total}] ${item.filePath} (ERROR) ===\n${item.text}`;
+        }
+        let body = item.text;
+        if (Number.isFinite(perItemCap) && body.length > perItemCap) {
+          body = sliceIdeaNumberedReadResult(item.rawText, {
+            requestedLimit: item.requestedLimit,
+            maxChars: perItemCap,
+          }).text;
+        }
+        return `=== [${idx + 1}/${total}] ${item.filePath} ===\n${body}`;
+      });
+
+      if (parsedArgs.droppedCount > 0) {
+        sections.push(`[agy-idea] ${parsedArgs.droppedCount} additional file(s) omitted (max ${MAX_BATCH_READ_FILES} per batch call).`);
+      }
+
+      const allFailed = preSliced.every((item) => item.isError);
+      return {
+        ...(allFailed ? { isError: true } : {}),
+        content: [{ type: 'text', text: sections.join('\n\n') }],
+      };
     },
   },
   {
@@ -184,14 +573,20 @@ export const CORE_TOOL_DEFINITIONS = [
   {
     name: 'idea_search_symbol',
     upstreamTool: 'search_symbol',
+    batchable: true,
     description:
-      'Search classes, interfaces, methods, or fields via IntelliJ symbol index. Set `include_external: true` to locate Maven/Gradle dependency or JDK symbols (`jar://` / `jrt://` paths can then be passed to `idea_read_decompiled`).',
+      'Search classes, interfaces, methods, or fields via IntelliJ symbol index. Pass `queries` to search multiple symbols in one call. Set `include_external: true` to locate dependency/JDK paths for `idea_read_decompiled`. For call chains, pass the FQN to `idea_call_hierarchy`.',
     inputSchema: {
       type: 'object',
       properties: {
         q: {
           type: 'string',
-          description: 'Symbol name or CamelHump query (e.g. "OrderService", "AbstractBeanFactory").',
+          description: 'Single symbol query or CamelHump fragment (e.g. "OrderService"). Use `queries` for batch lookups.',
+        },
+        queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Batch symbol queries (up to 15) executed concurrently in one call.',
         },
         paths: {
           type: 'array',
@@ -204,49 +599,99 @@ export const CORE_TOOL_DEFINITIONS = [
         },
         limit: {
           type: 'integer',
-          description: 'Maximum results to return (default: 20).',
+          description: 'Max results per query (default: 20).',
         },
         projectPath: PROJECT_PATH_PROP,
       },
-      required: ['q'],
+    },
+    validateArgs(args) {
+      const { queries } = extractSearchQueries(args);
+      if (queries.length === 0) {
+        return 'idea_search_symbol requires non-empty `q` or `queries`.';
+      }
+      return '';
     },
     extractPathHints(args) {
       return Array.isArray(args?.paths) ? args.paths : [];
     },
     buildSteps(args, projectRoot) {
-      return [
-        {
-          tool: 'search_symbol',
-          args: cleanUndefined({
-            q: String(args?.q || ''),
-            paths: normalizePathArray(projectRoot, args?.paths),
-            include_external: typeof args?.include_external === 'boolean' ? args.include_external : undefined,
-            limit: Number.isInteger(args?.limit) ? args.limit : undefined,
-          }),
-        },
-      ];
+      const { isBatch, queries } = extractSearchQueries(args);
+      const normalizedPaths = normalizePathArray(projectRoot, args?.paths);
+      const includeExternal = typeof args?.include_external === 'boolean' ? args.include_external : undefined;
+      const limit = Number.isInteger(args?.limit) ? args.limit : undefined;
+      return queries.map((qStr) => ({
+        tool: 'search_symbol',
+        meta: { query: qStr, isBatch },
+        args: cleanUndefined({
+          q: qStr,
+          paths: normalizedPaths,
+          include_external: includeExternal,
+          limit,
+        }),
+      }));
+    },
+    formatResult(stepResults, rawArgs) {
+      const { isBatch, droppedCount } = extractSearchQueries(rawArgs);
+      if (!isBatch && stepResults.length === 1) {
+        return stepResults[0].res;
+      }
+
+      const results = stepResults.map(({ step, res }) => {
+        const q = step?.meta?.query || step?.args?.q || '';
+        const text = extractToolText(res);
+        if (res?.isError) {
+          return { q, error: text || 'search_symbol failed' };
+        }
+        if (res?.structuredContent && typeof res.structuredContent === 'object' && !Array.isArray(res.structuredContent)) {
+          return { ...res.structuredContent, q };
+        }
+        const trimmed = text.trim();
+        if (trimmed.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              return { ...parsed, q };
+            }
+          } catch {
+            // fall through to raw text
+          }
+        }
+        return { q, raw: text };
+      });
+
+      const basePayload = {
+        results,
+        ...(droppedCount > 0 ? { droppedQueries: droppedCount } : {}),
+      };
+      const { payload, serialized } = trimBatchSearchPayload(basePayload, BATCH_SEARCH_MAX_CHARS);
+      const allFailed = results.every((r) => Boolean(r.error));
+      return {
+        ...(allFailed ? { isError: true } : {}),
+        structuredContent: payload,
+        content: [{ type: 'text', text: serialized }],
+      };
     },
   },
   {
     name: 'idea_call_hierarchy',
     upstreamTool: 'analyze_calls',
     description:
-      'Analyze incoming callers or outgoing callees of a JVM symbol via IntelliJ PSI hierarchy (accurately resolves interface implementations, overrides, and constructors).',
+      'Analyze incoming callers or outgoing callees of a JVM symbol via IntelliJ PSI hierarchy (resolves interface implementations, overrides, constructors, and external JAR dependencies).',
     inputSchema: {
       type: 'object',
       properties: {
         symbolFqn: {
           type: 'string',
-          description: 'Fully qualified symbol name (e.g. "com.example.OrderService#createOrder" or class FQN).',
+          description: 'Fully qualified symbol name (e.g. "com.example.OrderService.createOrder" or class FQN).',
         },
         analysisKind: {
           type: 'string',
           enum: ['INCOMING_CALLS', 'OUTGOING_CALLS'],
-          description: '"INCOMING_CALLS" (who calls this) or "OUTGOING_CALLS" (what this calls).',
+          description: '"INCOMING_CALLS" (callers) or "OUTGOING_CALLS" (callees).',
         },
         depth: {
           type: 'integer',
-          description: 'Call tree traversal depth (default: 2).',
+          description: 'Traversal depth (default: 2).',
         },
         maxChildren: {
           type: 'integer',
@@ -259,11 +704,11 @@ export const CORE_TOOL_DEFINITIONS = [
         treePath: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional subtree path for pagination.',
+          description: 'Subtree path for pagination.',
         },
         childOffset: {
           type: 'integer',
-          description: 'Optional child offset for pagination.',
+          description: 'Child offset for pagination.',
         },
         timeout: {
           type: 'integer',

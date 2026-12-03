@@ -25,16 +25,18 @@ When working in a Java, Kotlin, or JVM workspace with IntelliJ IDEA (2026.2+) ru
 
 3. **Inspect third-party JARs and JDK classes via `idea_search_symbol` + `idea_read_decompiled`**
    - Never guess library method signatures or Spring/Dubbo/Netty/JDK internals.
-   - Step 1: Call `idea_search_symbol(q: "ClassName", include_external: true)` to get the exact `jar://...` or `jrt://...` path.
-   - Step 2: Pass that virtual path to `idea_read_decompiled(file_path: "jar://...")` to read clean Fernflower-decompiled source code.
-   - For ordinary workspace source files, always use Antigravity's native `read_file`.
+   - Step 1: Call `idea_search_symbol(q: "ClassName", include_external: true)` (or batch `queries: ["ClassA", "ClassB"]` in one call) to locate exact `*-sources.jar!/.../*.java|*.kt`, `.jar!/.../*.class`, or `jrt://...` paths.
+   - Step 2: Pass those virtual paths to `idea_read_decompiled(file_path: "...")` (or batch `files: [{ file_path, offset, limit }, ...]` in one call) to read attached library sources or Fernflower-decompiled bytecode with exact sequential line slicing.
+   - **Scope boundary**: `idea_read_decompiled` only reads files inside the open IDEA project's dependencies and JDK. Use Antigravity's native `read_file` for ordinary local workspace files, and use shell `javap` / `jar` / unzipping `*-sources.jar` for historical or cross-version JARs not in the current project's dependencies.
 
 4. **Use PSI call hierarchy instead of text grep for polymorphic JVM code**
    - Text search misses interface implementations, abstract method overrides, overloaded methods, and Lombok/Kotlin synthesized accessors.
-   - Use `idea_call_hierarchy(symbolFqn, analysisKind: "INCOMING_CALLS" | "OUTGOING_CALLS")` and `idea_symbol_info(filePath, line, column)` for exact type and call-graph resolution.
+   - Use `idea_call_hierarchy(symbolFqn, analysisKind: "INCOMING_CALLS" | "OUTGOING_CALLS")` (works across both project code and external dependency JARs) and `idea_symbol_info(filePath, line, column)` for exact type and call-graph resolution.
 
 5. **Run single JUnit `@Test` methods directly**
    - Pass the test file path and 1-based line number of the `@Test` method directly to `idea_execute_run(filePath: "...", line: <line>)` (or pass a known `configurationName`) to run a single test method using IDEA's already-resolved classpath and environment.
 
-6. **Graceful fallback when IDEA is closed or project is not open**
-   - If any `idea_*` tool reports that IntelliJ IDEA MCP Server is unreachable or the current project is not open in IDEA, proceed seamlessly using native Antigravity tools (`run_command`, `read_file`, `agy-fast`, etc.) and **do not call `idea_*` tools again for the rest of the session** unless the user says they opened IntelliJ IDEA / this project. If the user explicitly asked for IDEA integration, remind them once to enable **Settings | Tools | MCP Server** (and check **Enable Brave Mode**) in IntelliJ IDEA 2026.2+.
+6. **Pass `projectPath` explicitly in multi-session / multi-project environments & graceful fallback**
+   - Always pass explicit `projectPath` when known (especially in Desktop 2.0 Hub without `roots/list`, concurrent sessions, or when multiple projects are open in IDEA).
+   - If an `idea_*` error reports workspace ambiguity or inability to auto-determine the project, check `Currently open IDEA project(s)`: if your current workspace IS listed there, simply retry with explicit `projectPath` instead of abandoning the plugin.
+   - Only if IntelliJ IDEA MCP Server is unreachable, OR your current workspace is genuinely NOT in `Currently open IDEA project(s)`, fall back seamlessly to native Antigravity tools (`run_command`, `read_file`, `agy-fast`, etc.) and **do not call `idea_*` tools again for the rest of the session** unless the user says they opened IntelliJ IDEA / this project. If the user explicitly asked for IDEA integration, remind them once to enable **Settings | Tools | MCP Server** (and check **Enable Brave Mode**) in IntelliJ IDEA 2026.2+.
