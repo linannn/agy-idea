@@ -106,8 +106,9 @@ Configure via environment variables or `$PLUGIN_DATA/config.json`:
 
 | Variable / Key | Default | Description |
 | --- | --- | --- |
-| `AGY_IDEA_MCP_URL` | *(auto-discovered)* | Explicit IDEA Streamable HTTP endpoint (e.g. `http://127.0.0.1:64342/stream`) |
+| `AGY_IDEA_MCP_URL` | *(auto-discovered)* | Explicit loopback IDEA `/stream` URL (e.g. `http://127.0.0.1:64342/stream`; set `AGY_IDEA_ALLOW_REMOTE=1` to opt into non-loopback hosts) |
 | `AGY_IDEA_PORTS` | `64342,64362,...` | Comma-separated candidate ports when auto-probing |
+| `AGY_IDEA_PROBE_TIMEOUT_MS` | `1000` | Interactive port-probe timeout in milliseconds |
 | `AGY_IDEA_DEBUGGER` / `debugger` | `off` | Set `1` / `true` to expose the 6 JVM debugger tools |
 | `AGY_IDEA_STOP_GUARD` / `stopGuard` | `true` | Set `0` / `false` to disable the automatic `Stop` compile guard |
 | `AGY_IDEA_MAX_CONTINUATIONS` | `2` | Max consecutive auto-fix continuations per user turn |
@@ -125,7 +126,7 @@ Configure via environment variables or `$PLUGIN_DATA/config.json`:
 ## Development & Validation
 
 ```bash
-npm test              # Isolated 13-suite test runner + real IDEA 2026.2.1 schema contract check
+npm test              # Isolated 14-suite test runner + real IDEA 2026.2.1 schema contract check
 npm run validate      # Run `agy plugin validate --strict .`
 npm run install-plugin
 ```

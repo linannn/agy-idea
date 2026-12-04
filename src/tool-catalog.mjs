@@ -362,6 +362,16 @@ export const CORE_TOOL_DEFINITIONS = [
       },
       required: ['files'],
     },
+    validateArgs(args) {
+      const rawFiles = Array.isArray(args?.files)
+        ? args.files
+        : (typeof args?.filePath === 'string' ? [args.filePath] : []);
+      const validFiles = rawFiles.filter((item) => typeof item === 'string' && item.trim());
+      if (validFiles.length === 0) {
+        return 'idea_diagnostics requires non-empty `files`.';
+      }
+      return '';
+    },
     extractPathHints(args) {
       if (Array.isArray(args?.files)) return args.files;
       if (typeof args?.filePath === 'string') return [args.filePath];
@@ -379,7 +389,7 @@ export const CORE_TOOL_DEFINITIONS = [
           args: cleanUndefined({
             files,
             min_severity: minSeverity,
-            timeout: Number.isInteger(args?.timeout) ? args.timeout : 10_000,
+            timeout: Number.isInteger(args?.timeout) && args.timeout > 0 ? args.timeout : 10_000,
           }),
         },
       ];
@@ -915,7 +925,12 @@ export const DEBUGGER_CORE_TOOL_DEFINITIONS = [
       },
     },
     extractPathHints(args) {
-      return typeof args?.filePath === 'string' ? [args.filePath] : [];
+      const hints = [];
+      if (typeof args?.filePath === 'string' && args.filePath.trim()) hints.push(args.filePath);
+      if (typeof args?.workingDirectory === 'string' && isAbsolute(args.workingDirectory)) {
+        hints.push(args.workingDirectory);
+      }
+      return hints;
     },
     buildSteps(args, projectRoot) {
       return [
@@ -923,9 +938,11 @@ export const DEBUGGER_CORE_TOOL_DEFINITIONS = [
           tool: 'xdebug_start_debugger_session',
           args: cleanUndefined({
             configurationName: args?.configurationName,
-            filePath: typeof args?.filePath === 'string' ? toProjectRelativePath(projectRoot, args.filePath) : undefined,
+            filePath: typeof args?.filePath === 'string' && args.filePath.trim()
+              ? toProjectRelativePath(projectRoot, args.filePath)
+              : undefined,
             line: Number.isInteger(args?.line) ? args.line : undefined,
-            timeout: Number.isInteger(args?.timeout) ? args.timeout : undefined,
+            timeout: Number.isInteger(args?.timeout) && args.timeout > 0 ? args.timeout : undefined,
             programArguments: args?.programArguments,
             workingDirectory: args?.workingDirectory,
             envs: args?.envs,

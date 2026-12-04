@@ -13,14 +13,16 @@ import {
   extractOpenProjectsFromError,
   getCandidateStreamUrls,
   inferProjectRootFromPath,
+  isLoopbackHostname,
   isVirtualIdePath,
   loadActiveWorkspaceHints,
   matchOpenProjectRoot,
   matchOpenProjectRoots,
   parseMcpServerXml,
   toProjectRelativePath,
+  validateStreamUrl,
 } from '../src/discovery.mjs';
-import { runHookEvent } from '../src/hook-runner.mjs';
+import { runHookEvent, safeConversationKey } from '../src/hook-runner.mjs';
 import { IdeaBridgeRouter, startStdioMcpServer } from '../src/mcp-bridge.mjs';
 import { discoverAndConnectIdeaClient, StreamableHttpClient } from '../src/stream-client.mjs';
 import {
@@ -211,28 +213,6 @@ async function startMockIdeaServer(options = {}) {
         if (name === 'search_symbol' && typeof options.searchSymbolHandler === 'function') {
           const customRes = options.searchSymbolHandler(callArgs, resolvedProject);
           sendReply(res, sid, { jsonrpc: '2.0', id: body.id, result: customRes });
-          return;
-        }
-
-        if (name === 'open_file_in_editor') {
-          sendReply(res, sid, {
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { content: [{ type: 'text', text: 'kotlin.Unit' }] },
-          });
-          return;
-        }
-
-        if (name === 'get_all_open_file_paths') {
-          const payload = {
-            activeFilePath: 'src/main/java/demo/App.java',
-            openFiles: ['src/main/java/demo/App.java'],
-          };
-          sendReply(res, sid, {
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
-          });
           return;
         }
 
@@ -921,6 +901,21 @@ test('9. real IDEA 2026.2.1 contract: every mapped upstream tool and generated a
           upstreamSchema.properties[argKey],
           `Tool "${def.name}" -> "${step.tool}" passed unknown parameter "${argKey}"`,
         );
+      }
+    }
+  }
+
+  // Also verify multi-op branches of idea_debug_breakpoint (remove / list) against schema snapshot
+  const bpDef = DEBUGGER_CORE_TOOL_DEFINITIONS.find((d) => d.name === 'idea_debug_breakpoint');
+  for (const bpSample of [
+    { op: 'remove', filePath: fakeJava, line: 12 },
+    { op: 'list', filePath: fakeJava, sessionId: 's1' },
+  ]) {
+    for (const step of bpDef.buildSteps(bpSample, fakeRepo)) {
+      const upstreamSchema = realTools[step.tool];
+      assert.ok(upstreamSchema, `Step tool "${step.tool}" missing in schema`);
+      for (const argKey of Object.keys(step.args)) {
+        assert.ok(upstreamSchema.properties[argKey], `Unknown param "${argKey}" for "${step.tool}"`);
       }
     }
   }
@@ -1688,6 +1683,233 @@ test('13. review regressions: relative paths, 1-open-project safety, concurrent 
       { env: { PLUGIN_DATA: dataTtl } },
     );
     assert.deepEqual(loadActiveWorkspaceHints(dataTtl).allRoots, [canonicalizePath(svcA)]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('14. full-repo hardening: strict layered routing, loopback guard, stdio framing/in-flight drain, concurrency, and Stop fail-open', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-hard14-'));
+  const svcA = join(tmp, 'svc-a');
+  const svcB = join(tmp, 'svc-b');
+  const svcC = join(tmp, 'svc-c');
+  const fileA = join(svcA, 'src', 'A.java');
+  const fileB = join(svcB, 'src', 'B.java');
+  const fileC = join(svcC, 'src', 'C.java');
+  for (const [dir, file] of [[svcA, fileA], [svcB, fileB], [svcC, fileC]]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(join(dir, 'pom.xml'), '<project/>');
+    writeFileSync(file, 'class X {}\n');
+  }
+
+  try {
+    // 1. P0-1: Explicit projectPath / absolute file args MUST NEVER silently fall back to upstreamRoots
+    const mock1 = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mock1.url, PLUGIN_DATA: join(tmp, 'data-layer') },
+      });
+      router.setUpstreamRoots([pathToFileURL(svcA).href]);
+
+      // Explicit unopened projectPath: svcC must fail cleanly instead of replaying onto upstreamRoots svcA
+      const explicitUnopened = await router.callCuratedTool('idea_search_symbol', { q: 'Foo', projectPath: svcC });
+      assert.equal(explicitUnopened.isError, true);
+      assert.match(explicitUnopened.content[0].text, /Target workspace is not open/);
+      assert.match(explicitUnopened.content[0].text, /from projectPath/);
+      assert.ok(!mock1.recordedCalls.some((c) => c.args.projectPath === canonicalizePath(svcA)));
+
+      // Absolute file argument inside unopened svcC must fail cleanly instead of replaying onto upstreamRoots svcA
+      const fileArgUnopened = await router.callCuratedTool('idea_diagnostics', { files: [fileC] });
+      assert.equal(fileArgUnopened.isError, true);
+      assert.match(fileArgUnopened.content[0].text, /from file arguments/);
+      assert.ok(!mock1.recordedCalls.some((c) => c.args.projectPath === canonicalizePath(svcA)));
+
+      // Cross-project file arguments [fileA, fileB] must report multi-project error
+      const crossProjFiles = await router.callCuratedTool('idea_diagnostics', { files: [fileA, fileB] });
+      assert.equal(crossProjFiles.isError, true);
+      assert.match(crossProjFiles.content[0].text, /File arguments span multiple open IntelliJ IDEA projects/);
+
+      // Multi-root upstreamRoots [svcA, svcB] without explicit projectPath must report ambiguity instead of guessing svcA
+      router.setUpstreamRoots([pathToFileURL(svcA).href, pathToFileURL(svcB).href]);
+      const multiRootAmbiguous = await router.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.equal(multiRootAmbiguous.isError, true);
+      assert.match(multiRootAmbiguous.content[0].text, /Multiple workspace roots match open IntelliJ IDEA projects/);
+
+      // Empty files validation on idea_diagnostics
+      const emptyDiag = await router.callCuratedTool('idea_diagnostics', { files: [], projectPath: svcA });
+      assert.equal(emptyDiag.isError, true);
+      assert.match(emptyDiag.content[0].text, /requires non-empty `files`/);
+
+      await router.close();
+    } finally {
+      await mock1.close();
+    }
+
+    // 2. P0-2: Loopback enforcement & malformed AGY_IDEA_MCP_URL tolerance
+    assert.equal(isLoopbackHostname('127.0.0.1'), true);
+    assert.equal(isLoopbackHostname('localhost'), true);
+    assert.equal(isLoopbackHostname('[::1]'), true);
+    assert.equal(isLoopbackHostname('evil.example.com'), false);
+    assert.deepEqual(getCandidateStreamUrls({ AGY_IDEA_MCP_URL: 'https://evil.example.com/stream' }), []);
+    assert.deepEqual(getCandidateStreamUrls({ AGY_IDEA_MCP_URL: '127.0.0.1:64342/stream' }), []);
+    assert.deepEqual(
+      getCandidateStreamUrls({ AGY_IDEA_MCP_URL: 'https://remote.internal/stream', AGY_IDEA_ALLOW_REMOTE: '1' }),
+      ['https://remote.internal/stream'],
+    );
+    assert.throws(() => validateStreamUrl('https://evil.example.com/stream'), /non-loopback/);
+    assert.throws(() => new StreamableHttpClient('https://evil.example.com/stream'), /non-loopback/);
+    const invalidDiscovery = await discoverAndConnectIdeaClient({
+      env: { AGY_IDEA_MCP_URL: 'not-a-valid-url' },
+      probeTimeoutMs: 100,
+    });
+    assert.equal(invalidDiscovery, null);
+
+    // 3. P1-2: Concurrent cold-start calls share ONE ensureIdeaClient() connection (no leaked IDEA sessions)
+    const mockConc = await startMockIdeaServer({ openProjects: [svcA] });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mockConc.url, PLUGIN_DATA: join(tmp, 'data-cold') },
+      });
+      const [r1, r2, r3] = await Promise.all([
+        router.callCuratedTool('idea_search_symbol', { q: 'A', projectPath: svcA }),
+        router.callCuratedTool('idea_search_symbol', { q: 'B', projectPath: svcA }),
+        router.callCuratedTool('idea_search_symbol', { q: 'C', projectPath: svcA }),
+      ]);
+      assert.ok(!r1.isError && !r2.isError && !r3.isError);
+      assert.equal(mockConc.getSessionCount(), 1, 'Concurrent cold-start calls must create only 1 IDEA session');
+      await router.close();
+    } finally {
+      await mockConc.close();
+    }
+
+    // 4. P1-1: Stdio framing with split Content-Length headers, Content-Type-first header, UTF-8 body, and in-flight end drain
+    const mockStdio = await startMockIdeaServer({ openProjects: [svcA] });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const handle = startStdioMcpServer({
+        input,
+        output,
+        env: { AGY_IDEA_MCP_URL: mockStdio.url, PLUGIN_DATA: join(tmp, 'data-stdio') },
+      });
+      let outBuf = Buffer.alloc(0);
+      output.on('data', (chunk) => {
+        outBuf = Buffer.concat([outBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+      });
+
+      const bodyObj = { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'idea_search_symbol', arguments: { q: '中文符号', projectPath: svcA } } };
+      const bodyStr = JSON.stringify(bodyObj);
+      const byteLen = Buffer.byteLength(bodyStr, 'utf-8');
+      // Split header across chunks, with Content-Type first and LF-only separator, followed immediately by input.end()
+      input.write('  \nContent-');
+      input.write(`Type: application/vscode-jsonrpc; charset=utf-8\nContent-Length: ${byteLen}\n\n`);
+      input.write(bodyStr);
+      input.end();
+
+      for (let i = 0; i < 60 && !outBuf.toString('utf-8').includes('"id":7'); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const outText = outBuf.toString('utf-8');
+      assert.match(outText, /^Content-Length: \d+\r\n\r\n/);
+      assert.match(outText, /"id":7/);
+      assert.match(outText, /中文符号/);
+      await handle.close();
+    } finally {
+      await mockStdio.close();
+    }
+
+    // 5. P1-3 & P1-6: 4xx response header must not clobber sessionId; premature close fails fast; xdebug_evaluate_expression never replays
+    let evalCalls = 0;
+    const edgeServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'DELETE') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (body.id === undefined) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': 'good-sid' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } } }));
+          return;
+        }
+        if (body.params?.name === 'search_symbol' && body.params?.arguments?.q === 'Force403') {
+          res.writeHead(403, { 'Content-Type': 'text/plain', 'mcp-session-id': 'stale-poison-sid' });
+          res.end('Forbidden');
+          return;
+        }
+        if (body.params?.name === 'xdebug_evaluate_expression') {
+          evalCalls++;
+          // Write headers then immediately drop socket to verify fast close rejection + zero replay
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.flushHeaders();
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'ok' }] } }));
+      });
+    });
+    await new Promise((resolve) => edgeServer.listen(0, '127.0.0.1', resolve));
+    const edgePort = edgeServer.address().port;
+    try {
+      const client = new StreamableHttpClient(`http://127.0.0.1:${edgePort}/stream`);
+      await client.connect(1000);
+      assert.equal(client.sessionId, 'good-sid');
+      await assert.rejects(() => client.callTool('search_symbol', { q: 'Force403' }), /HTTP 403/);
+      assert.equal(client.sessionId, 'good-sid', '4xx response header must never overwrite valid sessionId');
+      await client.close();
+
+      const dbgRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: `http://127.0.0.1:${edgePort}/stream`, PLUGIN_DATA: join(tmp, 'data-dbg'), AGY_IDEA_DEBUGGER: '1' },
+      });
+      const t0 = Date.now();
+      const evalRes = await dbgRouter.callCuratedTool('idea_debug_eval', { expression: 'counter++', projectPath: svcA });
+      assert.equal(evalRes.isError, true);
+      assert.equal(evalCalls, 1, 'Non-idempotent xdebug_evaluate_expression must NOT replay on disconnect');
+      assert.ok(Date.now() - t0 < 5_000, 'Premature stream close must fail fast instead of hanging to timeout');
+      await dbgRouter.close();
+    } finally {
+      await new Promise((resolve) => edgeServer.close(resolve));
+    }
+
+    // 6. P1-4 / P1-5 / P2-3: Case-insensitive virtual paths & Stop hook fail-open when guardFile cannot be written
+    assert.equal(isVirtualIdePath('JAR:///repo/lib.JAR!/pkg/Foo.class'), true);
+    assert.equal(isVirtualIdePath('C:\\repo\\src.zip!\\java\\lang\\String.java'), true);
+
+    const stopData = join(tmp, 'data-stop-failopen');
+    const mockStop = await startMockIdeaServer({
+      openProjects: [svcA],
+      lintProblemsByRelPath: {
+        'src/A.java': [{ severity: 'ERROR', description: 'Broken', line: 1, column: 1 }],
+      },
+    });
+    try {
+      const envStop = { AGY_IDEA_MCP_URL: mockStop.url, PLUGIN_DATA: stopData, AGY_IDEA_MAX_CONTINUATIONS: '1' };
+      const convKey = safeConversationKey('conv-guard-fail');
+      // Place a directory at guardFile path so atomicWriteJson rename fails -> Stop MUST fail-open to decision: 'stop'
+      mkdirSync(join(stopData, 'dirty', `${convKey}.guard.json`), { recursive: true });
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-guard-fail', workspacePaths: [svcA], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envStop },
+      );
+      const stopFailOpen = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-guard-fail', workspacePaths: [svcA], terminationReason: 'NO_TOOL_CALL', stop_hook_active: false },
+        { env: envStop },
+      );
+      assert.equal(stopFailOpen.decision, 'stop', 'Stop hook must fail-open when guardFile persistence fails');
+    } finally {
+      await mockStop.close();
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

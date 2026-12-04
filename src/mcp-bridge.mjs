@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalizePath,
@@ -10,8 +10,8 @@ import {
   isNoSuitableProjectError,
   isVirtualIdePath,
   loadActiveWorkspaceHints,
-  matchOpenProjectRoot,
   matchOpenProjectRoots,
+  pathsEqual,
   resolveDataDir,
 } from './discovery.mjs';
 import { discoverAndConnectIdeaClient } from './stream-client.mjs';
@@ -24,6 +24,7 @@ import {
 
 const BRIDGE_NAME = 'agy-idea';
 const BRIDGE_VERSION = '1.0.0';
+const DEFAULT_INTERACTIVE_PROBE_TIMEOUT_MS = 1_000;
 const BATCH_CONCURRENCY = 4;
 const OPEN_PROJECTS_CACHE_TTL_MS = 30_000;
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
@@ -32,17 +33,16 @@ const LONG_RUNNING_UPSTREAM_TOOLS = new Set([
   'build_project',
   'xdebug_start_debugger_session',
   'xdebug_control_session',
-  'xdebug_run_to_line',
 ]);
 const NON_IDEMPOTENT_UPSTREAM_TOOLS = new Set([
   'execute_run_configuration',
   'build_project',
   'rename_refactoring',
-  'reformat_file',
   'xdebug_start_debugger_session',
+  'xdebug_set_breakpoint',
+  'xdebug_remove_breakpoint',
   'xdebug_control_session',
-  'xdebug_run_to_line',
-  'xdebug_set_variable',
+  'xdebug_evaluate_expression',
 ]);
 
 function isRecoverableConnectionError(err) {
@@ -75,7 +75,7 @@ async function runWithConcurrency(items, concurrency, worker) {
 
 function resolveRawOpenProjectPath(openProjects, matchedCanon) {
   if (!matchedCanon) return '';
-  const exact = openProjects.find((p) => canonicalizePath(p) === matchedCanon);
+  const exact = openProjects.find((p) => pathsEqual(p, matchedCanon));
   return exact || matchedCanon;
 }
 
@@ -83,11 +83,15 @@ export class IdeaBridgeRouter {
   constructor(options = {}) {
     this.env = options.env || process.env;
     this.dataDir = options.dataDir || resolveDataDir(this.env);
-    this.probeTimeoutMs = options.probeTimeoutMs || 300;
+    const envProbe = Number.parseInt(String(this.env.AGY_IDEA_PROBE_TIMEOUT_MS || ''), 10);
+    this.probeTimeoutMs = Number.isInteger(options.probeTimeoutMs) && options.probeTimeoutMs > 0
+      ? options.probeTimeoutMs
+      : (Number.isInteger(envProbe) && envProbe > 0 ? envProbe : DEFAULT_INTERACTIVE_PROBE_TIMEOUT_MS);
     this.openProjectsCacheTtlMs = Number.isInteger(options.openProjectsCacheTtlMs)
       ? options.openProjectsCacheTtlMs
       : OPEN_PROJECTS_CACHE_TTL_MS;
     this.client = null;
+    this._connectingClientPromise = null;
     this.knownOpenProjects = [];
     this.knownOpenProjectsUpdatedAt = 0;
     this.upstreamRoots = [];
@@ -126,12 +130,22 @@ export class IdeaBridgeRouter {
     if (this.client && this.client.initialized) {
       return this.client;
     }
-    this.client = await discoverAndConnectIdeaClient({
+    if (this._connectingClientPromise) {
+      return this._connectingClientPromise;
+    }
+    this._connectingClientPromise = discoverAndConnectIdeaClient({
       env: this.env,
       probeTimeoutMs: this.probeTimeoutMs,
       clientName: BRIDGE_NAME,
-    });
-    return this.client;
+    })
+      .then((connected) => {
+        this.client = connected;
+        return connected;
+      })
+      .finally(() => {
+        this._connectingClientPromise = null;
+      });
+    return this._connectingClientPromise;
   }
 
   _resolveProjectCandidates(toolDef, rawArgs) {
@@ -139,7 +153,8 @@ export class IdeaBridgeRouter {
       ? canonicalizePath(rawArgs.projectPath.trim())
       : '';
 
-    const argHints = [];
+    const argFilePaths = [];
+    const argInferredRoots = [];
     const rawHints = toolDef.extractPathHints ? toolDef.extractPathHints(rawArgs) : [];
     for (const h of rawHints) {
       const trimmed = typeof h === 'string' ? h.trim() : '';
@@ -147,82 +162,121 @@ export class IdeaBridgeRouter {
       if (!trimmed || isVirtualIdePath(trimmed) || (!isAbsolute(trimmed) && !trimmed.startsWith('file://'))) {
         continue;
       }
-      const inferred = inferProjectRootFromPath(trimmed);
-      if (inferred) argHints.push(canonicalizePath(inferred));
       const canonH = canonicalizePath(trimmed);
-      if (canonH) argHints.push(canonH);
+      if (canonH) argFilePaths.push(canonH);
+      const inferred = inferProjectRootFromPath(trimmed);
+      if (inferred) {
+        const canonInferred = canonicalizePath(inferred);
+        if (canonInferred) argInferredRoots.push(canonInferred);
+      }
     }
-    const uniqueArgHints = [...new Set(argHints.filter(Boolean))];
+    const uniqueArgFiles = [...new Set(argFilePaths)];
+    const uniqueArgRoots = [...new Set(argInferredRoots)];
     const upstreamRoots = [...this.upstreamRoots];
 
     const wsHints = loadActiveWorkspaceHints(this.dataDir);
     const fallbackRoots = [...wsHints.allRoots];
     const procCwd = process.cwd();
     const home = homedir();
-    if (procCwd && procCwd !== '/' && procCwd !== home) {
+    if (procCwd && procCwd !== dirname(procCwd) && !pathsEqual(procCwd, home)) {
       const inferredFromCwd = inferProjectRootFromPath(procCwd);
       if (inferredFromCwd) {
         const canonCwdRoot = canonicalizePath(inferredFromCwd);
-        if (canonCwdRoot && !fallbackRoots.includes(canonCwdRoot)) {
+        if (canonCwdRoot && !fallbackRoots.some((r) => pathsEqual(r, canonCwdRoot))) {
           fallbackRoots.push(canonCwdRoot);
         }
       }
     }
 
-    const authoritative = [
-      ...(explicitProjectPath ? [explicitProjectPath] : []),
-      ...uniqueArgHints,
-      ...upstreamRoots,
-    ];
+    // Strict priority layers: higher layers MUST NEVER silently fall back to lower layers
+    let activeLayer;
+    if (explicitProjectPath) {
+      activeLayer = {
+        kind: 'explicit',
+        label: 'projectPath',
+        matchCandidates: [explicitProjectPath],
+        inferredRoots: [],
+        displayCandidates: [explicitProjectPath],
+      };
+    } else if (uniqueArgFiles.length > 0) {
+      activeLayer = {
+        kind: 'argHints',
+        label: 'file arguments',
+        matchCandidates: uniqueArgFiles,
+        inferredRoots: uniqueArgRoots,
+        displayCandidates: uniqueArgRoots.length > 0 ? uniqueArgRoots : uniqueArgFiles,
+      };
+    } else if (upstreamRoots.length > 0) {
+      activeLayer = {
+        kind: 'upstreamRoots',
+        label: 'workspace roots',
+        matchCandidates: upstreamRoots,
+        inferredRoots: [],
+        displayCandidates: upstreamRoots,
+      };
+    } else {
+      activeLayer = {
+        kind: 'fallback',
+        label: 'fallback workspace hints',
+        matchCandidates: fallbackRoots,
+        inferredRoots: [],
+        displayCandidates: fallbackRoots,
+      };
+    }
+
     return {
       explicitProjectPath,
-      argHints: uniqueArgHints,
+      argFilePaths: uniqueArgFiles,
+      argInferredRoots: uniqueArgRoots,
       upstreamRoots,
       fallbackRoots,
-      authoritative: [...new Set(authoritative)],
-      hasAuthoritative: authoritative.length > 0,
+      activeLayer,
     };
   }
 
+  _matchLayerAgainstOpenProjects(layer, openProjects) {
+    if (!layer || layer.matchCandidates.length === 0) return [];
+    const direct = matchOpenProjectRoots(openProjects, layer.matchCandidates);
+    if (direct.length > 0) return direct;
+    if (layer.kind === 'argHints' && layer.inferredRoots.length > 0) {
+      return matchOpenProjectRoots(openProjects, layer.inferredRoots);
+    }
+    return [];
+  }
+
   _selectProjectRoot(toolDef, rawArgs, resolved = this._resolveProjectCandidates(toolDef, rawArgs)) {
+    const layer = resolved.activeLayer;
     const freshOpen = this._getFreshOpenProjects();
-    if (resolved.explicitProjectPath) {
-      const matched = freshOpen.length > 0
-        ? matchOpenProjectRoot(freshOpen, [resolved.explicitProjectPath])
-        : '';
-      return matched ? resolveRawOpenProjectPath(freshOpen, matched) : resolved.explicitProjectPath;
-    }
 
-    if (resolved.hasAuthoritative) {
-      if (freshOpen.length > 0) {
-        const matched = matchOpenProjectRoot(freshOpen, resolved.authoritative);
-        if (matched) return resolveRawOpenProjectPath(freshOpen, matched);
+    if (freshOpen.length > 0 && layer.matchCandidates.length > 0) {
+      const matchedOpen = this._matchLayerAgainstOpenProjects(layer, freshOpen);
+      if (matchedOpen.length === 1) {
+        return resolveRawOpenProjectPath(freshOpen, matchedOpen[0]);
       }
-      if (resolved.argHints.length > 0) {
-        return inferProjectRootFromPath(resolved.argHints[0]) || resolved.argHints[0];
-      }
-      if (resolved.upstreamRoots.length > 0) {
-        return inferProjectRootFromPath(resolved.upstreamRoots[0]) || resolved.upstreamRoots[0];
-      }
-    }
-
-    // Multi-session-safe fallback: never silently omit projectPath when fallbackRoots exist,
-    // otherwise IDEA with 1 open project would silently execute against the wrong project.
-    if (resolved.fallbackRoots.length > 0) {
-      if (freshOpen.length > 0) {
-        const matchedOpen = matchOpenProjectRoots(freshOpen, resolved.fallbackRoots);
-        if (matchedOpen.length === 1) {
-          return resolveRawOpenProjectPath(freshOpen, matchedOpen[0]);
-        }
-        if (resolved.fallbackRoots.length === 1) {
-          return resolved.fallbackRoots[0];
-        }
+      if (matchedOpen.length > 1) {
         return this._getProbeSentinelPath();
       }
-      if (resolved.fallbackRoots.length === 1) {
-        return resolved.fallbackRoots[0];
+    }
+
+    if (layer.kind === 'explicit') {
+      return layer.matchCandidates[0];
+    }
+    if (layer.kind === 'argHints') {
+      const roots = layer.inferredRoots.length > 0 ? layer.inferredRoots : layer.matchCandidates;
+      return roots.length === 1 ? roots[0] : this._getProbeSentinelPath();
+    }
+    if (layer.kind === 'upstreamRoots') {
+      if (layer.matchCandidates.length === 1) {
+        return inferProjectRootFromPath(layer.matchCandidates[0]) || layer.matchCandidates[0];
       }
-      // Multiple active JVM workspaces without fresh openProjects: probe IDEA to fetch current OpenProjects
+      return this._getProbeSentinelPath();
+    }
+    // Multi-session-safe fallback: never omit projectPath when fallbackRoots exist,
+    // otherwise IDEA with 1 open project would silently execute against the wrong project.
+    if (layer.matchCandidates.length === 1) {
+      return layer.matchCandidates[0];
+    }
+    if (layer.matchCandidates.length > 1) {
       return this._getProbeSentinelPath();
     }
     return '';
@@ -365,9 +419,11 @@ export class IdeaBridgeRouter {
           content: [{ type: 'text', text: `[agy-idea] IDEA MCP call failed: ${connErr.message}` }],
         };
       }
-      // Connection dropped or IDEA changed port — reset client and open-project cache; only replay idempotent tools
-      this.client = null;
-      this._setKnownOpenProjects([]);
+      // Connection dropped or IDEA changed port — only reset if this failed client is still the active instance
+      if (this.client === client) {
+        this.client = null;
+        this._setKnownOpenProjects([]);
+      }
       if (!canReplayOnDisconnect && connErr.code !== 'ECONNREFUSED') {
         return {
           isError: true,
@@ -407,19 +463,10 @@ export class IdeaBridgeRouter {
       this._setKnownOpenProjects(openProjects);
       if (openProjects.length > 0) {
         const resolved = this._resolveProjectCandidates(toolDef, rawArgs);
-        let matchedCanon = '';
-        let ambiguousMatches = [];
-
-        if (resolved.hasAuthoritative) {
-          matchedCanon = matchOpenProjectRoot(openProjects, resolved.authoritative);
-        } else if (resolved.fallbackRoots.length > 0) {
-          const fallbackMatches = matchOpenProjectRoots(openProjects, resolved.fallbackRoots);
-          if (fallbackMatches.length === 1) {
-            matchedCanon = fallbackMatches[0];
-          } else if (fallbackMatches.length > 1) {
-            ambiguousMatches = fallbackMatches;
-          }
-        }
+        const layer = resolved.activeLayer;
+        const layerMatches = this._matchLayerAgainstOpenProjects(layer, openProjects);
+        const matchedCanon = layerMatches.length === 1 ? layerMatches[0] : '';
+        const ambiguousMatches = layerMatches.length > 1 ? layerMatches : [];
 
         const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
         if (targetProjectPath && targetProjectPath !== initialRoot) {
@@ -432,13 +479,20 @@ export class IdeaBridgeRouter {
             };
           }
         } else if (ambiguousMatches.length > 1) {
+          const scopePrefix = layer.kind === 'argHints'
+            ? 'File arguments span multiple open IntelliJ IDEA projects'
+            : (layer.kind === 'upstreamRoots'
+              ? 'Multiple workspace roots match open IntelliJ IDEA projects'
+              : (layer.kind === 'explicit'
+                ? 'Provided `projectPath` contains multiple open IntelliJ IDEA projects'
+                : 'Multiple active workspaces match open IntelliJ IDEA projects'));
           return {
             isError: true,
             content: [
               {
                 type: 'text',
                 text:
-                  `[agy-idea] Multiple active workspaces match open IntelliJ IDEA projects `
+                  `[agy-idea] ${scopePrefix} `
                   + `(matched: ${ambiguousMatches.join(', ')}). `
                   + `Pass explicit \`projectPath\` to avoid querying the wrong project. `
                   + `Currently open IDEA project(s): ${openProjects.join(', ')}.`,
@@ -446,10 +500,7 @@ export class IdeaBridgeRouter {
             ],
           };
         } else if (!targetProjectPath) {
-          if (resolved.hasAuthoritative) {
-            const sourceLabel = resolved.explicitProjectPath
-              ? 'projectPath'
-              : (resolved.argHints.length > 0 ? 'file arguments' : 'workspace roots');
+          if (layer.kind !== 'fallback') {
             return {
               isError: true,
               content: [
@@ -457,15 +508,15 @@ export class IdeaBridgeRouter {
                   type: 'text',
                   text:
                     `[agy-idea] Target workspace is not open in IntelliJ IDEA `
-                    + `(resolved candidate(s) from ${sourceLabel}: ${resolved.authoritative.join(', ')}). `
+                    + `(resolved candidate(s) from ${layer.label}: ${layer.displayCandidates.join(', ')}). `
                     + `Currently open IDEA project(s): ${openProjects.join(', ')}. `
                     + `Open this project in IDEA or pass explicit \`projectPath\`.`,
                 },
               ],
             };
           }
-          const fallbackNote = resolved.fallbackRoots.length > 0
-            ? `fallback candidate(s): ${resolved.fallbackRoots.join(', ')}`
+          const fallbackNote = layer.displayCandidates.length > 0
+            ? `fallback candidate(s): ${layer.displayCandidates.join(', ')}`
             : 'no active JVM workspace hint recorded';
           return {
             isError: true,
@@ -543,15 +594,26 @@ export function startStdioMcpServer({
   let rawBuffer = Buffer.alloc(0);
   let upstreamSupportsRoots = false;
   let nextServerReqId = 1;
+  let inFlight = 0;
+  let inputEnded = false;
+  let shutdownStarted = false;
   const pendingUpstreamRequests = new Map();
 
+  output.on('error', () => {
+    // Ignore EPIPE / closed downstream pipe gracefully
+  });
+
   const writeMessage = (obj) => {
-    const json = JSON.stringify(obj);
-    if (framingMode === 'content-length') {
-      const byteLen = Buffer.byteLength(json, 'utf-8');
-      output.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
-    } else {
-      output.write(`${json}\n`);
+    try {
+      const json = JSON.stringify(obj);
+      if (framingMode === 'content-length') {
+        const byteLen = Buffer.byteLength(json, 'utf-8');
+        output.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+      } else {
+        output.write(`${json}\n`);
+      }
+    } catch {
+      // Ignore write failures on closed output stream
     }
   };
 
@@ -672,19 +734,65 @@ export function startStdioMcpServer({
     }
   };
 
+  const finalizeShutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    router.close().finally(() => {
+      if (input === process.stdin) process.exit(0);
+    });
+  };
+
+  const dispatchIncomingMessage = (parsed) => {
+    inFlight++;
+    Promise.resolve()
+      .then(() => handleIncomingMessage(parsed))
+      .catch(() => {
+        // Prevent unhandled rejections from crashing the stdio MCP bridge
+      })
+      .finally(() => {
+        inFlight--;
+        if (inputEnded && inFlight === 0) {
+          finalizeShutdown();
+        }
+      });
+  };
+
+  const stripLeadingAsciiWhitespace = (buf) => {
+    let i = 0;
+    while (i < buf.length && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) {
+      i++;
+    }
+    return i === 0 ? buf : buf.subarray(i);
+  };
+
   const drainBuffer = () => {
     while (rawBuffer.length > 0) {
       if (!framingMode) {
-        const preview = rawBuffer.subarray(0, Math.min(rawBuffer.length, 32)).toString('utf-8').trimStart();
-        if (!preview) return;
-        framingMode = /^content-length:/i.test(preview) ? 'content-length' : 'ndjson';
+        rawBuffer = stripLeadingAsciiWhitespace(rawBuffer);
+        if (rawBuffer.length === 0) return;
+        const firstByte = rawBuffer[0];
+        if (firstByte === 0x7b /* { */ || firstByte === 0x5b /* [ */) {
+          framingMode = 'ndjson';
+        } else {
+          const nlIdx = rawBuffer.indexOf('\n');
+          if (nlIdx === -1) return; // Wait for full first line so split "Content-" headers are not misclassified
+          const firstLine = rawBuffer.subarray(0, nlIdx).toString('utf-8').trim();
+          framingMode = /^[a-zA-Z0-9-]+:\s*/.test(firstLine) ? 'content-length' : 'ndjson';
+        }
       }
 
       if (framingMode === 'content-length') {
-        const headerEnd = rawBuffer.indexOf('\r\n\r\n');
-        const altHeaderEnd = headerEnd === -1 ? rawBuffer.indexOf('\n\n') : -1;
-        const sepPos = headerEnd !== -1 ? headerEnd : altHeaderEnd;
-        const sepLen = headerEnd !== -1 ? 4 : 2;
+        const crlfEnd = rawBuffer.indexOf('\r\n\r\n');
+        const lfEnd = rawBuffer.indexOf('\n\n');
+        let sepPos = -1;
+        let sepLen = 0;
+        if (crlfEnd !== -1 && (lfEnd === -1 || crlfEnd < lfEnd)) {
+          sepPos = crlfEnd;
+          sepLen = 4;
+        } else if (lfEnd !== -1) {
+          sepPos = lfEnd;
+          sepLen = 2;
+        }
         if (sepPos === -1) return;
 
         const headerText = rawBuffer.subarray(0, sepPos).toString('utf-8');
@@ -701,7 +809,7 @@ export function startStdioMcpServer({
         rawBuffer = rawBuffer.subarray(totalNeeded);
         try {
           const parsed = JSON.parse(bodyText);
-          handleIncomingMessage(parsed);
+          dispatchIncomingMessage(parsed);
         } catch {
           // Ignore malformed JSON frame
         }
@@ -713,7 +821,7 @@ export function startStdioMcpServer({
         if (!line) continue;
         try {
           const parsed = JSON.parse(line);
-          handleIncomingMessage(parsed);
+          dispatchIncomingMessage(parsed);
         } catch {
           // Ignore malformed line
         }
@@ -727,22 +835,21 @@ export function startStdioMcpServer({
     drainBuffer();
   });
 
-  const shutdown = () => {
-    router.close().finally(() => {
-      if (input === process.stdin) process.exit(0);
-    });
-  };
-
-  input.on('end', shutdown);
+  input.on('end', () => {
+    inputEnded = true;
+    if (inFlight === 0) {
+      finalizeShutdown();
+    }
+  });
   if (input === process.stdin) {
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', finalizeShutdown);
+    process.on('SIGTERM', finalizeShutdown);
   }
 
   return { router, close: () => router.close() };
 }
 
-const isMain = process.argv[1] && canonicalizePath(process.argv[1]) === canonicalizePath(fileURLToPath(import.meta.url));
+const isMain = Boolean(process.argv[1] && pathsEqual(process.argv[1], fileURLToPath(import.meta.url)));
 if (isMain) {
   startStdioMcpServer();
 }

@@ -104,8 +104,9 @@ npm run install-plugin
 
 | 变量名 / 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `AGY_IDEA_MCP_URL` | *（自动探测）* | 手动指定 IDEA `/stream` 地址（如 `http://127.0.0.1:64342/stream`） |
+| `AGY_IDEA_MCP_URL` | *（自动探测）* | 手动指定本机回环 IDEA `/stream` 地址（如 `http://127.0.0.1:64342/stream`；连接非回环地址需显式设置 `AGY_IDEA_ALLOW_REMOTE=1`） |
 | `AGY_IDEA_PORTS` | `64342,64362,...` | 自定义并发探测的候选端口列表 |
+| `AGY_IDEA_PROBE_TIMEOUT_MS` | `1000` | 交互式端口探测超时毫秒数 |
 | `AGY_IDEA_DEBUGGER` / `debugger` | `off` | 设为 `1` 或 `true` 开启 6 个 JVM 断点调试工具 |
 | `AGY_IDEA_STOP_GUARD` / `stopGuard` | `true` | 设为 `0` 或 `false` 关闭 `Stop` 自动编译红线守门员 |
 | `AGY_IDEA_MAX_CONTINUATIONS` | `2` | 单轮用户对话最多允许自动打回修复的次数上限 |
@@ -123,7 +124,7 @@ npm run install-plugin
 ## 开发与验证
 
 ```bash
-npm test              # 运行 13 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
+npm test              # 运行 14 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
 npm run validate      # 执行 `agy plugin validate --strict .`
 npm run install-plugin
 ```

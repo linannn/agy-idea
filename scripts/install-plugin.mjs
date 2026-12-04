@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT = dirname(__dirname);
-const PLUGIN_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'agy-idea');
+const ROOT = resolve(dirname(__dirname));
+const PLUGIN_DIR = resolve(join(homedir(), '.gemini', 'config', 'plugins', 'agy-idea'));
 const PKG_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8')).version || '0.1.0';
 
 function ensureExecutable(filePath) {
@@ -15,12 +15,19 @@ function ensureExecutable(filePath) {
   }
 }
 
-ensureExecutable(join(ROOT, 'src', 'mcp-bridge.mjs'));
-ensureExecutable(join(ROOT, 'src', 'hook-runner.mjs'));
+const sameDir = process.platform === 'win32'
+  ? ROOT.toLowerCase() === PLUGIN_DIR.toLowerCase()
+  : ROOT === PLUGIN_DIR;
+if (sameDir) {
+  ensureExecutable(join(PLUGIN_DIR, 'src', 'mcp-bridge.mjs'));
+  ensureExecutable(join(PLUGIN_DIR, 'src', 'hook-runner.mjs'));
+  console.log(`[install] already running inside ${PLUGIN_DIR} (v${PKG_VERSION}); skipped copy`);
+  process.exit(0);
+}
 
 mkdirSync(join(PLUGIN_DIR, 'assets'), { recursive: true });
-mkdirSync(join(PLUGIN_DIR, 'src'), { recursive: true });
-mkdirSync(join(PLUGIN_DIR, 'skills', 'idea-bridge'), { recursive: true });
+rmSync(join(PLUGIN_DIR, 'src'), { recursive: true, force: true });
+rmSync(join(PLUGIN_DIR, 'skills'), { recursive: true, force: true });
 
 for (const file of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md', 'README.zh-CN.md', 'LICENSE']) {
   const src = join(ROOT, file);

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
-import { getCandidateStreamUrls } from './discovery.mjs';
+import { getCandidateStreamUrls, validateStreamUrl } from './discovery.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_PROBE_TIMEOUT_MS = 280;
@@ -54,8 +54,11 @@ function parseSseMessages(chunkBuffer, onJsonMessage) {
 
 export class StreamableHttpClient {
   constructor(endpointUrl, options = {}) {
-    this.endpointUrl = endpointUrl;
-    this.parsedUrl = new URL(endpointUrl);
+    this.parsedUrl = validateStreamUrl(endpointUrl, {
+      env: options.env || process.env,
+      allowRemote: Boolean(options.allowRemote),
+    });
+    this.endpointUrl = this.parsedUrl.href;
     this.clientName = options.clientName || 'agy-idea';
     this.clientVersion = options.clientVersion || '1.0.0';
     this.sessionId = null;
@@ -131,6 +134,12 @@ export class StreamableHttpClient {
     this.sessionId = null;
     if (!sid) return;
     await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
       const req = transport.request(
         {
@@ -146,14 +155,16 @@ export class StreamableHttpClient {
         },
         (res) => {
           res.resume();
-          res.on('end', resolve);
+          res.on('end', finish);
+          res.on('close', finish);
+          res.on('error', finish);
         },
       );
       req.setTimeout(200, () => {
         req.destroy();
-        resolve();
+        finish();
       });
-      req.on('error', () => resolve());
+      req.on('error', finish);
       req.end();
     });
   }
@@ -177,6 +188,20 @@ export class StreamableHttpClient {
     }
 
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
       const req = transport.request(
         {
@@ -189,26 +214,35 @@ export class StreamableHttpClient {
           headers,
         },
         (res) => {
-          const newSid = res.headers['mcp-session-id'];
-          if (typeof newSid === 'string' && newSid.trim()) {
-            this.sessionId = newSid.trim();
-          }
-          res.resume();
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            res.on('end', resolve);
+          const statusCode = res.statusCode || 500;
+          if (statusCode >= 200 && statusCode < 300) {
+            const newSid = res.headers['mcp-session-id'];
+            if (typeof newSid === 'string' && newSid.trim()) {
+              this.sessionId = newSid.trim();
+            }
+            res.resume();
+            res.on('end', finishResolve);
+            res.on('close', finishResolve);
+            res.on('error', finishReject);
           } else {
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
             res.on('end', () => {
-              reject(new McpHttpStatusError(res.statusCode || 500, Buffer.concat(chunks).toString('utf-8'), this.endpointUrl));
+              finishReject(new McpHttpStatusError(statusCode, Buffer.concat(chunks).toString('utf-8'), this.endpointUrl));
             });
+            res.on('close', () => {
+              if (!settled) {
+                finishReject(new McpHttpStatusError(statusCode, Buffer.concat(chunks).toString('utf-8'), this.endpointUrl));
+              }
+            });
+            res.on('error', finishReject);
           }
         },
       );
-      req.setTimeout(timeoutMs, () => {
+      const timer = setTimeout(() => {
         req.destroy(new Error(`Notification ${method} timed out after ${timeoutMs}ms`));
-      });
-      req.on('error', reject);
+      }, timeoutMs);
+      req.on('error', finishReject);
       req.end(body);
     });
   }
@@ -285,11 +319,6 @@ export class StreamableHttpClient {
           headers,
         },
         (res) => {
-          const newSid = res.headers['mcp-session-id'];
-          if (typeof newSid === 'string' && newSid.trim()) {
-            this.sessionId = newSid.trim();
-          }
-
           const statusCode = res.statusCode || 500;
           const contentType = String(res.headers['content-type'] || '').toLowerCase();
 
@@ -299,8 +328,18 @@ export class StreamableHttpClient {
             res.on('end', () => {
               finishReject(new McpHttpStatusError(statusCode, Buffer.concat(errChunks).toString('utf-8'), this.endpointUrl));
             });
+            res.on('close', () => {
+              if (!settled) {
+                finishReject(new McpHttpStatusError(statusCode, Buffer.concat(errChunks).toString('utf-8'), this.endpointUrl));
+              }
+            });
             res.on('error', finishReject);
             return;
+          }
+
+          const newSid = res.headers['mcp-session-id'];
+          if (typeof newSid === 'string' && newSid.trim()) {
+            this.sessionId = newSid.trim();
           }
 
           const handleRpcMessage = (msg) => {
@@ -338,6 +377,11 @@ export class StreamableHttpClient {
                 finishReject(new Error(`SSE stream closed before receiving response for ${method} (id=${reqId})`));
               }
             });
+            res.on('close', () => {
+              if (!settled) {
+                finishReject(new Error(`socket hang up: SSE stream terminated prematurely for ${method} (id=${reqId})`));
+              }
+            });
             res.on('error', (err) => {
               if (!settled) finishReject(err);
             });
@@ -357,6 +401,11 @@ export class StreamableHttpClient {
                 }
               } catch (parseErr) {
                 finishReject(new Error(`Invalid JSON response from ${this.endpointUrl}: ${parseErr.message}`));
+              }
+            });
+            res.on('close', () => {
+              if (!settled) {
+                finishReject(new Error(`socket hang up: HTTP response terminated prematurely for ${method} (id=${reqId})`));
               }
             });
             res.on('error', finishReject);
@@ -426,12 +475,12 @@ export async function discoverAndConnectIdeaClient({
 
   const attempts = await Promise.all(
     urls.map(async (url, index) => {
-      const client = new StreamableHttpClient(url, { clientName });
       try {
+        const client = new StreamableHttpClient(url, { clientName, env });
         const serverInfo = await client.connect(probeTimeoutMs);
         return { ok: true, client, serverInfo, index, score: scoreServerInfo(serverInfo) };
       } catch {
-        return { ok: false, client, index, score: 0 };
+        return { ok: false, client: null, index, score: 0 };
       }
     }),
   );

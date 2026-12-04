@@ -14,8 +14,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalizePath, inferProjectRootFromPath, resolveDataDir } from './discovery.mjs';
-import { IdeaBridgeRouter } from './mcp-bridge.mjs';
+import { canonicalizePath, inferProjectRootFromPath, pathsEqual, resolveDataDir } from './discovery.mjs';
 
 const JVM_SOURCE_EXTENSIONS = new Set(['.java', '.kt', '.kts', '.scala', '.groovy']);
 const EDIT_TOOL_NAMES = new Set([
@@ -39,17 +38,19 @@ const MAX_REPORTED_ERRORS = 15;
 const MAX_REASON_CHARS = 2400;
 
 function atomicWriteJson(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
     writeFileSync(tmpFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf-8', mode: 0o600 });
     renameSync(tmpFile, filePath);
+    return true;
   } catch {
     try {
       rmSync(tmpFile, { force: true });
     } catch {
       // ignore cleanup failure
     }
+    return false;
   }
 }
 
@@ -417,16 +418,16 @@ export function extractLintErrorsFromToolResult(toolResult) {
 
 export function formatStopContinuationReason(errors) {
   const shown = errors.slice(0, MAX_REPORTED_ERRORS);
-  const lines = shown.map((e) => `- ${e.filePath}:${e.line}:${e.column} — ${e.description}`);
+  const lines = shown.map((e) => `- ${e.filePath}:${e.line}:${e.column}: ${e.description}`);
   if (errors.length > MAX_REPORTED_ERRORS) {
-    lines.push(`- ... 以及另外 ${errors.length - MAX_REPORTED_ERRORS} 处编译错误`);
+    lines.push(`- ... and ${errors.length - MAX_REPORTED_ERRORS} more compilation error(s)`);
   }
   let body = lines.join('\n');
   if (body.length > MAX_REASON_CHARS) {
     body = `${body.slice(0, MAX_REASON_CHARS)}...`;
   }
   return (
-    '[agy-idea] IntelliJ IDEA 检测到本轮修改存在编译错误（无需运行 mvn/gradle，请直接修复以下红线后再结束）：\n'
+    '[agy-idea] IntelliJ IDEA detected compilation errors in your edited JVM files (no mvn/gradle needed; fix these before finishing):\n'
     + body
   );
 }
@@ -511,7 +512,7 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
-    const continuationActive = Boolean(payload?.continuationActive);
+    const continuationActive = Boolean(payload?.continuationActive || payload?.stop_hook_active);
     const continuationCount = continuationActive ? loadContinuationCount(guardFile) : 0;
 
     // 2. Hard loop cap across consecutive forced continuations in the same user turn
@@ -535,7 +536,8 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
-    // 4. Probe IDEA & run incremental in-memory lint_files grouped by project root
+    // 4. Lazy-load bridge only when dirty JVM files exist, probe IDEA & lint within total Stop time budget
+    const { IdeaBridgeRouter } = await import('./mcp-bridge.mjs');
     const router = new IdeaBridgeRouter({
       env,
       dataDir,
@@ -548,6 +550,11 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       router.setUpstreamRoots(wsRoots);
     }
 
+    const totalBudgetMs = Math.max(
+      2_000,
+      Number.parseInt(String(env.AGY_IDEA_STOP_BUDGET_MS || '12000'), 10) || 12_000,
+    );
+    const deadlineMs = Date.now() + totalBudgetMs;
     const allErrors = [];
     try {
       const client = await router.ensureIdeaClient();
@@ -563,12 +570,18 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
         filesByProject.get(rootKey).push(file);
       }
 
-      const lintTimeout = Number.parseInt(String(env.AGY_IDEA_LINT_TIMEOUT_MS || '8000'), 10) || 8_000;
+      const baseLintTimeout = Math.max(
+        1_000,
+        Number.parseInt(String(env.AGY_IDEA_LINT_TIMEOUT_MS || '8000'), 10) || 8_000,
+      );
       for (const [, batchFiles] of filesByProject) {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs < 800) break;
+        const batchTimeout = Math.min(baseLintTimeout, Math.max(1_000, remainingMs - 400));
         const lintRes = await router.callCuratedTool('idea_diagnostics', {
           files: batchFiles,
           min_severity: 'error',
-          timeout: lintTimeout,
+          timeout: batchTimeout,
         });
         const batchErrors = extractLintErrorsFromToolResult(lintRes);
         if (batchErrors && batchErrors.length > 0) {
@@ -587,13 +600,17 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
-    // 5. Found compilation errors — clear current dirty batch, persist incremented counter, and bounce back
+    // 5. Found compilation errors — clear current dirty batch, persist incremented counter, and bounce back.
+    // Fail-open if guardFile cannot be persisted so we never bypass the anti-infinite-loop cap.
     rmSync(dirtyLogFile, { force: true });
-    atomicWriteJson(guardFile, {
+    const guardSaved = atomicWriteJson(guardFile, {
       conversationId: convId,
       continuationCount: continuationCount + 1,
       updatedAt: Date.now(),
     });
+    if (!guardSaved) {
+      return { decision: 'stop' };
+    }
 
     return {
       decision: 'continue',
@@ -636,7 +653,7 @@ async function cliMain() {
   }
 }
 
-const isMain = process.argv[1] && canonicalizePath(process.argv[1]) === canonicalizePath(fileURLToPath(import.meta.url));
+const isMain = Boolean(process.argv[1] && pathsEqual(process.argv[1], fileURLToPath(import.meta.url)));
 if (isMain) {
   cliMain();
 }
