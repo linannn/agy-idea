@@ -318,6 +318,14 @@ export function extractOpenProjectsFromError(toolResultOrError) {
 }
 
 export function isNoSuitableProjectError(toolResultOrError) {
+  if (toolResultOrError && typeof toolResultOrError === 'object') {
+    if (
+      Array.isArray(toolResultOrError.structuredContent?.projects)
+      || Array.isArray(toolResultOrError.data?.projects)
+    ) {
+      return true;
+    }
+  }
   const texts = [];
   if (typeof toolResultOrError === 'string') texts.push(toolResultOrError);
   else if (toolResultOrError && typeof toolResultOrError === 'object') {

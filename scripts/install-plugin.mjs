@@ -3,6 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from '
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pathsEqual } from '../src/discovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(dirname(__dirname));
@@ -15,13 +16,13 @@ function ensureExecutable(filePath) {
   }
 }
 
-const sameDir = process.platform === 'win32'
-  ? ROOT.toLowerCase() === PLUGIN_DIR.toLowerCase()
-  : ROOT === PLUGIN_DIR;
-if (sameDir) {
-  ensureExecutable(join(PLUGIN_DIR, 'src', 'mcp-bridge.mjs'));
-  ensureExecutable(join(PLUGIN_DIR, 'src', 'hook-runner.mjs'));
-  console.log(`[install] already running inside ${PLUGIN_DIR} (v${PKG_VERSION}); skipped copy`);
+// Resolve symlinks and compare real paths so symlinked plugin dirs NEVER rmSync the source repo itself
+const sameTarget =
+  pathsEqual(ROOT, PLUGIN_DIR)
+  || pathsEqual(join(ROOT, 'src'), join(PLUGIN_DIR, 'src'))
+  || pathsEqual(join(ROOT, 'skills'), join(PLUGIN_DIR, 'skills'));
+if (sameTarget) {
+  console.log(`[install] ${PLUGIN_DIR} already resolves to source repo ${ROOT} (v${PKG_VERSION}); skipped copy`);
   process.exit(0);
 }
 

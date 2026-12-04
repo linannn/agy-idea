@@ -13,6 +13,7 @@ import {
   matchOpenProjectRoots,
   pathsEqual,
   resolveDataDir,
+  validateStreamUrl,
 } from './discovery.mjs';
 import { discoverAndConnectIdeaClient } from './stream-client.mjs';
 import {
@@ -92,6 +93,7 @@ export class IdeaBridgeRouter {
       : OPEN_PROJECTS_CACHE_TTL_MS;
     this.client = null;
     this._connectingClientPromise = null;
+    this._closeEpoch = 0;
     this.knownOpenProjects = [];
     this.knownOpenProjectsUpdatedAt = 0;
     this.upstreamRoots = [];
@@ -133,12 +135,17 @@ export class IdeaBridgeRouter {
     if (this._connectingClientPromise) {
       return this._connectingClientPromise;
     }
+    const epoch = this._closeEpoch;
     this._connectingClientPromise = discoverAndConnectIdeaClient({
       env: this.env,
       probeTimeoutMs: this.probeTimeoutMs,
       clientName: BRIDGE_NAME,
     })
       .then((connected) => {
+        if (this._closeEpoch !== epoch) {
+          connected?.close().catch(() => {});
+          return null;
+        }
         this.client = connected;
         return connected;
       })
@@ -176,14 +183,16 @@ export class IdeaBridgeRouter {
 
     const wsHints = loadActiveWorkspaceHints(this.dataDir);
     const fallbackRoots = [...wsHints.allRoots];
-    const procCwd = process.cwd();
-    const home = homedir();
-    if (procCwd && procCwd !== dirname(procCwd) && !pathsEqual(procCwd, home)) {
-      const inferredFromCwd = inferProjectRootFromPath(procCwd);
-      if (inferredFromCwd) {
-        const canonCwdRoot = canonicalizePath(inferredFromCwd);
-        if (canonCwdRoot && !fallbackRoots.some((r) => pathsEqual(r, canonCwdRoot))) {
-          fallbackRoots.push(canonCwdRoot);
+    if (fallbackRoots.length === 0) {
+      const procCwd = process.cwd();
+      const home = homedir();
+      if (procCwd && procCwd !== dirname(procCwd) && !pathsEqual(procCwd, home)) {
+        const inferredFromCwd = inferProjectRootFromPath(procCwd);
+        if (inferredFromCwd) {
+          const canonCwdRoot = canonicalizePath(inferredFromCwd);
+          if (canonCwdRoot) {
+            fallbackRoots.push(canonCwdRoot);
+          }
         }
       }
     }
@@ -282,7 +291,7 @@ export class IdeaBridgeRouter {
     return '';
   }
 
-  async callCuratedTool(toolName, rawArgs = {}) {
+  async callCuratedTool(toolName, rawArgs = {}, options = {}) {
     if (BLOCKED_UPSTREAM_TOOLS.has(toolName)) {
       return {
         isError: true,
@@ -315,6 +324,17 @@ export class IdeaBridgeRouter {
 
     let client = await this.ensureIdeaClient();
     if (!client) {
+      const explicitUrl = String(this.env.AGY_IDEA_MCP_URL || '').trim();
+      if (explicitUrl) {
+        try {
+          validateStreamUrl(explicitUrl, { env: this.env });
+        } catch (urlErr) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `[agy-idea] ${urlErr.message}` }],
+          };
+        }
+      }
       const disabledPlugins = findDisabledMcpPlugins(this.env);
       const disabledHint = disabledPlugins.length > 0
         ? ` Detected bundled plugin disabled in ${disabledPlugins.join(', ')} — re-enable "MCP Server" in Settings | Plugins first, then`
@@ -333,6 +353,7 @@ export class IdeaBridgeRouter {
       };
     }
 
+    const deadlineMs = Number.isFinite(options?.deadlineMs) ? options.deadlineMs : null;
     const executeWithRoot = async (activeClient, projectRoot, { probeFirstOnBatch = false } = {}) => {
       const steps = toolDef.buildSteps(rawArgs || {}, projectRoot);
       const runOneStep = async (step) => {
@@ -342,9 +363,12 @@ export class IdeaBridgeRouter {
           callArgs.projectPath = projectRoot;
         }
         const defaultTimeoutMs = LONG_RUNNING_UPSTREAM_TOOLS.has(step.tool) ? 65_000 : 35_000;
-        const timeoutMs = Number.isInteger(callArgs.timeout)
+        let timeoutMs = Number.isInteger(callArgs.timeout)
           ? Math.max(callArgs.timeout + 5_000, 10_000)
           : defaultTimeoutMs;
+        if (deadlineMs !== null) {
+          timeoutMs = Math.max(500, Math.min(timeoutMs, deadlineMs - Date.now()));
+        }
         const res = await activeClient.callTool(step.tool, callArgs, timeoutMs);
         return { step, tool: step.tool, res };
       };
@@ -403,6 +427,7 @@ export class IdeaBridgeRouter {
     const probeSentinel = this._getProbeSentinelPath();
     const initialResolved = this._resolveProjectCandidates(toolDef, rawArgs);
     const initialRoot = this._selectProjectRoot(toolDef, rawArgs, initialResolved);
+    let activeRoot = initialRoot;
     const probeFirstOnBatch =
       !initialRoot
       || initialRoot === probeSentinel
@@ -470,7 +495,14 @@ export class IdeaBridgeRouter {
 
         const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
         if (targetProjectPath && targetProjectPath !== initialRoot) {
+          if (deadlineMs !== null && deadlineMs - Date.now() < 400) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: '[agy-idea] IDEA MCP retry skipped: time budget exhausted.' }],
+            };
+          }
           try {
+            activeRoot = targetProjectPath;
             outcome = await executeWithRoot(client, targetProjectPath, { probeFirstOnBatch: false });
           } catch (err) {
             return {
@@ -546,6 +578,17 @@ export class IdeaBridgeRouter {
     }
 
     if (outcome.failedStep) {
+      if (activeRoot === probeSentinel) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: '[agy-idea] No open IntelliJ IDEA project found. Open the project in IDEA or pass explicit `projectPath`.',
+            },
+          ],
+        };
+      }
       return outcome.failedStep;
     }
 
@@ -577,9 +620,11 @@ export class IdeaBridgeRouter {
   }
 
   async close() {
-    if (this.client) {
-      await this.client.close();
-      this.client = null;
+    this._closeEpoch++;
+    const current = this.client;
+    this.client = null;
+    if (current) {
+      await current.close();
     }
   }
 }
@@ -594,10 +639,13 @@ export function startStdioMcpServer({
   let rawBuffer = Buffer.alloc(0);
   let upstreamSupportsRoots = false;
   let nextServerReqId = 1;
+  let lastAppliedRootsSeq = 0;
   let inFlight = 0;
   let inputEnded = false;
   let shutdownStarted = false;
+  let pendingRootsPromise = null;
   const pendingUpstreamRequests = new Map();
+  const pendingRootsHandlers = new Map();
 
   output.on('error', () => {
     // Ignore EPIPE / closed downstream pipe gracefully
@@ -619,8 +667,34 @@ export function startStdioMcpServer({
 
   const requestUpstreamRoots = () => {
     if (!upstreamSupportsRoots) return;
-    const reqId = `agy_idea_roots_${nextServerReqId++}`;
-    pendingUpstreamRequests.set(reqId, 'roots/list');
+    const seq = nextServerReqId++;
+    const reqId = `agy_idea_roots_${seq}`;
+    let resolveRoots;
+    const rootsPromise = new Promise((resolve) => {
+      resolveRoots = resolve;
+    });
+    const finishRoots = () => {
+      const entry = pendingRootsHandlers.get(reqId);
+      if (!entry) return;
+      pendingRootsHandlers.delete(reqId);
+      clearTimeout(entry.timer);
+      if (pendingRootsPromise === rootsPromise) {
+        pendingRootsPromise = null;
+      }
+      resolveRoots();
+    };
+    // Only unblock waiting tools/call on timeout; keep pendingUpstreamRequests so late responses still update roots
+    const timer = setTimeout(() => {
+      finishRoots();
+    }, 300);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (pendingUpstreamRequests.size >= 64) {
+      const oldestKey = pendingUpstreamRequests.keys().next().value;
+      if (oldestKey !== undefined) pendingUpstreamRequests.delete(oldestKey);
+    }
+    pendingUpstreamRequests.set(reqId, { kind: 'roots/list', seq });
+    pendingRootsHandlers.set(reqId, { timer, finish: finishRoots });
+    pendingRootsPromise = rootsPromise;
     writeMessage({
       jsonrpc: '2.0',
       id: reqId,
@@ -634,10 +708,14 @@ export function startStdioMcpServer({
 
     // Handle response to our upstream request (e.g. roots/list)
     if (msg.id !== undefined && msg.method === undefined) {
-      const kind = pendingUpstreamRequests.get(msg.id);
+      const pending = pendingUpstreamRequests.get(msg.id);
       pendingUpstreamRequests.delete(msg.id);
-      if (kind === 'roots/list' && Array.isArray(msg.result?.roots)) {
-        router.setUpstreamRoots(msg.result.roots);
+      if (pending?.kind === 'roots/list') {
+        if (pending.seq > lastAppliedRootsSeq && Array.isArray(msg.result?.roots)) {
+          lastAppliedRootsSeq = pending.seq;
+          router.setUpstreamRoots(msg.result.roots);
+        }
+        pendingRootsHandlers.get(msg.id)?.finish();
       }
       return;
     }
@@ -699,6 +777,9 @@ export function startStdioMcpServer({
       if (method === 'tools/call') {
         const toolName = String(params?.name || '');
         const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+        if (pendingRootsPromise && !(typeof toolArgs.projectPath === 'string' && toolArgs.projectPath.trim())) {
+          await pendingRootsPromise;
+        }
         const result = await router.callCuratedTool(toolName, toolArgs);
         writeMessage({ jsonrpc: '2.0', id, result });
         return;
@@ -737,6 +818,9 @@ export function startStdioMcpServer({
   const finalizeShutdown = () => {
     if (shutdownStarted) return;
     shutdownStarted = true;
+    for (const entry of [...pendingRootsHandlers.values()]) {
+      entry.finish();
+    }
     router.close().finally(() => {
       if (input === process.stdin) process.exit(0);
     });

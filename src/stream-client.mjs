@@ -68,6 +68,7 @@ export class StreamableHttpClient {
     this.initialized = false;
     this._nextId = 1;
     this._sessionEpoch = 0;
+    this._closeEpoch = 0;
     this._connectingPromise = null;
   }
 
@@ -75,6 +76,7 @@ export class StreamableHttpClient {
     if (this.initialized) return this.serverInfo;
     if (this._connectingPromise) return this._connectingPromise;
 
+    const connectEpoch = this._closeEpoch;
     this._connectingPromise = (async () => {
       try {
         const initRes = await this._sendRpcRequest(
@@ -90,6 +92,12 @@ export class StreamableHttpClient {
           timeoutMs,
           { allowSessionRetry: false },
         );
+        if (this._closeEpoch !== connectEpoch) {
+          await this._sendDeleteSession(this.sessionId);
+          this.sessionId = null;
+          this.initialized = false;
+          throw new Error('IDEA MCP client closed during connect');
+        }
         if (typeof initRes?.protocolVersion === 'string' && initRes.protocolVersion.trim()) {
           this.protocolVersion = initRes.protocolVersion.trim();
         }
@@ -98,6 +106,12 @@ export class StreamableHttpClient {
 
         // Fire notifications/initialized per MCP spec before marking initialized so concurrent callers await _connectingPromise
         await this._sendNotification('notifications/initialized', {}, Math.max(timeoutMs, 500));
+        if (this._closeEpoch !== connectEpoch) {
+          await this._sendDeleteSession(this.sessionId);
+          this.sessionId = null;
+          this.initialized = false;
+          throw new Error('IDEA MCP client closed during connect');
+        }
         this._sessionEpoch++;
         this.initialized = true;
         return this.serverInfo;
@@ -128,10 +142,7 @@ export class StreamableHttpClient {
     );
   }
 
-  async close() {
-    const sid = this.sessionId;
-    this.initialized = false;
-    this.sessionId = null;
+  async _sendDeleteSession(sid) {
     if (!sid) return;
     await new Promise((resolve) => {
       let settled = false;
@@ -142,11 +153,8 @@ export class StreamableHttpClient {
       };
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
       const req = transport.request(
+        this.parsedUrl,
         {
-          protocol: this.parsedUrl.protocol,
-          hostname: this.parsedUrl.hostname,
-          port: this.parsedUrl.port,
-          path: `${this.parsedUrl.pathname}${this.parsedUrl.search}`,
           method: 'DELETE',
           agent: false,
           headers: {
@@ -167,6 +175,14 @@ export class StreamableHttpClient {
       req.on('error', finish);
       req.end();
     });
+  }
+
+  async close() {
+    this._closeEpoch++;
+    const sid = this.sessionId;
+    this.initialized = false;
+    this.sessionId = null;
+    await this._sendDeleteSession(sid);
   }
 
   async _sendNotification(method, params = {}, timeoutMs = 1_000) {
@@ -204,11 +220,8 @@ export class StreamableHttpClient {
 
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
       const req = transport.request(
+        this.parsedUrl,
         {
-          protocol: this.parsedUrl.protocol,
-          hostname: this.parsedUrl.hostname,
-          port: this.parsedUrl.port,
-          path: `${this.parsedUrl.pathname}${this.parsedUrl.search}`,
           method: 'POST',
           agent: false,
           headers,
@@ -309,11 +322,8 @@ export class StreamableHttpClient {
 
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
       const req = transport.request(
+        this.parsedUrl,
         {
-          protocol: this.parsedUrl.protocol,
-          hostname: this.parsedUrl.hostname,
-          port: this.parsedUrl.port,
-          path: `${this.parsedUrl.pathname}${this.parsedUrl.search}`,
           method: 'POST',
           agent: false,
           headers,
@@ -391,7 +401,7 @@ export class StreamableHttpClient {
             res.on('end', () => {
               const rawText = Buffer.concat(chunks).toString('utf-8').trim();
               if (!rawText) {
-                finishResolve({});
+                finishReject(new Error(`Empty HTTP ${statusCode} response from ${this.endpointUrl} for ${method} (id=${reqId})`));
                 return;
               }
               try {
@@ -439,15 +449,15 @@ export class StreamableHttpClient {
     };
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
     const transport = this.parsedUrl.protocol === 'https:' ? https : http;
-    const req = transport.request({
-      protocol: this.parsedUrl.protocol,
-      hostname: this.parsedUrl.hostname,
-      port: this.parsedUrl.port,
-      path: `${this.parsedUrl.pathname}${this.parsedUrl.search}`,
-      method: 'POST',
-      agent: false,
-      headers,
-    }, (res) => res.resume());
+    const req = transport.request(
+      this.parsedUrl,
+      {
+        method: 'POST',
+        agent: false,
+        headers,
+      },
+      (res) => res.resume(),
+    );
     req.setTimeout(1_000, () => req.destroy());
     req.on('error', () => {});
     req.end(body);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,7 @@ import {
   getCandidateStreamUrls,
   inferProjectRootFromPath,
   isLoopbackHostname,
+  isNoSuitableProjectError,
   isVirtualIdePath,
   loadActiveWorkspaceHints,
   matchOpenProjectRoot,
@@ -527,8 +528,6 @@ test('5. stdio protocol: handles both NDJSON and Content-Length framing + upstre
     assert.equal(initReply.result.serverInfo.name, 'agy-idea');
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    await new Promise((r) => setTimeout(r, 50));
-
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
     const listReply = await waitForId(2);
     assert.equal(listReply.result.tools.length, 8);
@@ -1910,6 +1909,294 @@ test('14. full-repo hardening: strict layered routing, loopback guard, stdio fra
     } finally {
       await mockStop.close();
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop deadlineMs, roots/list pipeline, empty HTTP 200, close race', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-hard15-'));
+  const svcA = join(tmp, 'svc-a');
+  const svcB = join(tmp, 'svc-b');
+  const fileA = join(svcA, 'src', 'A.java');
+  mkdirSync(dirname(fileA), { recursive: true });
+  mkdirSync(svcB, { recursive: true });
+  writeFileSync(join(svcA, 'pom.xml'), '<project/>');
+  writeFileSync(join(svcB, 'pom.xml'), '<project/>');
+  writeFileSync(fileA, 'class A {}\n');
+
+  try {
+    // 1. P1-1: IPv6 [::1] StreamableHttpClient connect, callTool, and DELETE close
+    let ipv6Server = null;
+    try {
+      ipv6Server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          if (req.method === 'DELETE') {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+          if (body.id === undefined) {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          if (body.method === 'initialize') {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': 'v6-sid' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'ipv6-ok' }] } }));
+        });
+      });
+      await new Promise((resolve, reject) => {
+        ipv6Server.once('error', reject);
+        ipv6Server.listen(0, '::1', resolve);
+      });
+    } catch {
+      ipv6Server = null;
+    }
+    if (ipv6Server) {
+      try {
+        const v6Port = ipv6Server.address().port;
+        const v6Client = new StreamableHttpClient(`http://[::1]:${v6Port}/stream`);
+        await v6Client.connect(1_000);
+        const res = await v6Client.callTool('search_symbol', { q: 'Foo' });
+        assert.equal(res.content[0].text, 'ipv6-ok');
+        await v6Client.close();
+      } finally {
+        await new Promise((resolve) => ipv6Server.close(resolve));
+      }
+    }
+
+    // 2. P1-2: install-plugin.mjs MUST NOT delete repo src/ or skills/ when plugin dir is symlinked to repo
+    const fakeHome = join(tmp, 'fake-home');
+    const pluginsParent = join(fakeHome, '.gemini', 'config', 'plugins');
+    mkdirSync(pluginsParent, { recursive: true });
+    symlinkSync(REPO_ROOT, join(pluginsParent, 'agy-idea'), process.platform === 'win32' ? 'junction' : 'dir');
+    const installResult = await new Promise((resolve) => {
+      const proc = spawn(process.execPath, [join(REPO_ROOT, 'scripts', 'install-plugin.mjs')], {
+        env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      proc.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+      proc.stderr.on('data', (d) => { err += d.toString('utf-8'); });
+      proc.on('close', (code) => resolve({ code, out, err }));
+    });
+    assert.equal(installResult.code, 0, `install-plugin failed: ${installResult.err}`);
+    assert.match(installResult.out, /skipped copy/);
+    assert.ok(existsSync(join(REPO_ROOT, 'src', 'mcp-bridge.mjs')), 'Repo src/ must remain intact');
+    assert.ok(existsSync(join(REPO_ROOT, 'skills', 'idea-bridge', 'SKILL.md')), 'Repo skills/ must remain intact');
+
+    // 3. P1-3 + P2-1 + P2-3: Stop deadlineMs clamps HTTP timeout; empty HTTP 200 rejected; close() aborts in-flight connect()
+    let mode = 'hang-call';
+    let delayedCloseDeletes = 0;
+    const edgeSrv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'DELETE') {
+          delayedCloseDeletes++;
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (mode === 'empty-200') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('');
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (body.id === undefined) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          const reply = () => {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': 'edge-sid' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } } }));
+          };
+          if (mode === 'slow-init') {
+            setTimeout(reply, 80);
+          } else {
+            reply();
+          }
+          return;
+        }
+        // Hang tools/call intentionally (never reply until client times out)
+      });
+    });
+    await new Promise((resolve) => edgeSrv.listen(0, '127.0.0.1', resolve));
+    const edgePort = edgeSrv.address().port;
+    const edgeUrl = `http://127.0.0.1:${edgePort}/stream`;
+    try {
+      // P1-3: deadlineMs clamps HTTP call timeout instead of inflating to timeout + 5000 (13s)
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: edgeUrl, PLUGIN_DATA: join(tmp, 'data-deadline') },
+      });
+      const t0 = Date.now();
+      const timedOutRes = await router.callCuratedTool(
+        'idea_diagnostics',
+        { files: [fileA], timeout: 8000, projectPath: svcA },
+        { deadlineMs: Date.now() + 600 },
+      );
+      const elapsed = Date.now() - t0;
+      assert.equal(timedOutRes.isError, true);
+      assert.match(timedOutRes.content[0].text, /timed out/);
+      assert.ok(elapsed < 2_500, `deadlineMs must clamp HTTP timeout (elapsed=${elapsed}ms)`);
+      await router.close();
+
+      // P2-1: Empty HTTP 200 must reject rather than resolve {}
+      mode = 'empty-200';
+      const emptyClient = new StreamableHttpClient(edgeUrl);
+      await assert.rejects(() => emptyClient.connect(500), /Empty HTTP 200 response/);
+
+      // P2-3: close() during in-flight connect() must not leave client initialized or leak session
+      mode = 'slow-init';
+      const raceClient = new StreamableHttpClient(edgeUrl);
+      const connectP = raceClient.connect(1_000);
+      await new Promise((r) => setTimeout(r, 20));
+      await raceClient.close();
+      await assert.rejects(() => connectP, /closed during connect/);
+      assert.equal(raceClient.initialized, false);
+      assert.equal(raceClient.sessionId, null);
+      assert.ok(delayedCloseDeletes >= 1, 'Session acquired during closed connect must be cleaned up with DELETE');
+    } finally {
+      await new Promise((resolve) => edgeSrv.close(resolve));
+    }
+
+    // 4. P1-4: Pipelined notifications/initialized + tools/call waits for roots/list response before routing
+    const mockPipe = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const handle = startStdioMcpServer({
+        input,
+        output,
+        env: { AGY_IDEA_MCP_URL: mockPipe.url, PLUGIN_DATA: join(tmp, 'data-pipe') },
+      });
+      let outBuf = '';
+      const replies = new Map();
+      output.on('data', (chunk) => {
+        outBuf += chunk.toString('utf-8');
+        let idx;
+        while ((idx = outBuf.indexOf('\n')) !== -1) {
+          const line = outBuf.slice(0, idx).trim();
+          outBuf = outBuf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'roots/list' && msg.id !== undefined) {
+            setTimeout(() => {
+              input.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { roots: [{ uri: pathToFileURL(svcB).href }] } })}\n`);
+            }, 30);
+          } else if (msg.id !== undefined) {
+            replies.set(msg.id, msg);
+          }
+        }
+      });
+
+      // Pipeline initialize -> notifications/initialized -> tools/call immediately with ZERO sleep
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: { roots: { listChanged: true } } } })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'idea_search_symbol', arguments: { q: 'Pipelined' } } })}\n`);
+
+      for (let i = 0; i < 60 && !replies.has(2); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(replies.has(2), 'Should receive pipelined tools/call reply');
+      assert.ok(!replies.get(2).result.isError, 'Pipelined tools/call should wait for roots/list and succeed');
+      assert.equal(mockPipe.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcB));
+      await handle.close();
+    } finally {
+      await mockPipe.close();
+    }
+
+    // 5. P2-4 & P2-5 + activeRoot regression: Structured projects detection, probeSentinel self-heal error passthrough, & remote URL error
+    assert.equal(
+      isNoSuitableProjectError({ isError: true, structuredContent: { projects: [{ path: svcA }] }, content: [{ type: 'text', text: 'Localized msg' }] }),
+      true,
+    );
+
+    // When probeSentinel self-heals to svcA and svcA returns a real tool error, preserve that real error verbatim
+    const svcCUnopened = join(tmp, 'svc-c-unopened');
+    mkdirSync(svcCUnopened, { recursive: true });
+    writeFileSync(join(svcCUnopened, 'pom.xml'), '<project/>');
+    const mockRealErr = await startMockIdeaServer({
+      openProjects: [svcA],
+      searchSymbolHandler: () => ({
+        isError: true,
+        content: [{ type: 'text', text: 'Symbol index is still warming up' }],
+      }),
+    });
+    try {
+      const healErrRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mockRealErr.url, PLUGIN_DATA: join(tmp, 'data-heal-err') },
+      });
+      healErrRouter.setUpstreamRoots([pathToFileURL(svcA).href, pathToFileURL(svcCUnopened).href]);
+      const realErrRes = await healErrRouter.callCuratedTool('idea_search_symbol', { q: 'Missing' });
+      assert.equal(realErrRes.isError, true);
+      assert.match(realErrRes.content[0].text, /Symbol index is still warming up/);
+      assert.ok(!realErrRes.content[0].text.includes('No open IntelliJ IDEA project found'));
+      await healErrRouter.close();
+    } finally {
+      await mockRealErr.close();
+    }
+
+    // Late (>300ms) and out-of-order roots/list responses still update upstreamRoots without older response overwriting newer
+    const mockLateRoots = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const handle = startStdioMcpServer({
+        input,
+        output,
+        env: { AGY_IDEA_MCP_URL: mockLateRoots.url, PLUGIN_DATA: join(tmp, 'data-late-roots') },
+      });
+      let outBuf = '';
+      const rootsReqIds = [];
+      output.on('data', (chunk) => {
+        outBuf += chunk.toString('utf-8');
+        let idx;
+        while ((idx = outBuf.indexOf('\n')) !== -1) {
+          const line = outBuf.slice(0, idx).trim();
+          outBuf = outBuf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'roots/list' && msg.id !== undefined) {
+            rootsReqIds.push(msg.id);
+          }
+        }
+      });
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: { roots: { listChanged: true } } } })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' })}\n`);
+      await new Promise((r) => setTimeout(r, 340)); // exceed 300ms unblock timeout
+      assert.equal(rootsReqIds.length, 2);
+      // Deliver newer response (seq 2 -> svcB) first, then older stale response (seq 1 -> svcA)
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: rootsReqIds[1], result: { roots: [{ uri: pathToFileURL(svcB).href }] } })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: rootsReqIds[0], result: { roots: [{ uri: pathToFileURL(svcA).href }] } })}\n`);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(handle.router.upstreamRoots, [canonicalizePath(svcB)], 'Late newer roots/list must apply and stale response must not overwrite it');
+      await handle.close();
+    } finally {
+      await mockLateRoots.close();
+    }
+
+    const badUrlRouter = new IdeaBridgeRouter({
+      env: { AGY_IDEA_MCP_URL: 'https://evil.example.com/stream', PLUGIN_DATA: join(tmp, 'data-badurl') },
+      probeTimeoutMs: 100,
+    });
+    const badUrlRes = await badUrlRouter.callCuratedTool('idea_search_symbol', { q: 'X' });
+    assert.equal(badUrlRes.isError, true);
+    assert.match(badUrlRes.content[0].text, /Refusing non-loopback/);
+    await badUrlRouter.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

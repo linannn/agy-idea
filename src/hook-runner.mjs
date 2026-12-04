@@ -507,12 +507,12 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
+    const continuationActive = Boolean(payload?.continuationActive || payload?.stop_hook_active);
     if (!existsSync(dirtyLogFile)) {
-      if (!payload?.continuationActive) rmSync(guardFile, { force: true });
+      if (!continuationActive) rmSync(guardFile, { force: true });
       return { decision: 'stop' };
     }
 
-    const continuationActive = Boolean(payload?.continuationActive || payload?.stop_hook_active);
     const continuationCount = continuationActive ? loadContinuationCount(guardFile) : 0;
 
     // 2. Hard loop cap across consecutive forced continuations in the same user turn
@@ -537,26 +537,27 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
     }
 
     // 4. Lazy-load bridge only when dirty JVM files exist, probe IDEA & lint within total Stop time budget
-    const { IdeaBridgeRouter } = await import('./mcp-bridge.mjs');
-    const router = new IdeaBridgeRouter({
-      env,
-      dataDir,
-      probeTimeoutMs: 260,
-    });
-    const wsRoots = Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0
-      ? payload.workspacePaths
-      : loggedWs;
-    if (wsRoots.length > 0) {
-      router.setUpstreamRoots(wsRoots);
-    }
-
     const totalBudgetMs = Math.max(
       2_000,
       Number.parseInt(String(env.AGY_IDEA_STOP_BUDGET_MS || '12000'), 10) || 12_000,
     );
     const deadlineMs = Date.now() + totalBudgetMs;
     const allErrors = [];
+    let router = null;
     try {
+      const { IdeaBridgeRouter } = await import('./mcp-bridge.mjs');
+      router = new IdeaBridgeRouter({
+        env,
+        dataDir,
+        probeTimeoutMs: 260,
+      });
+      const wsRoots = Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0
+        ? payload.workspacePaths
+        : loggedWs;
+      if (wsRoots.length > 0) {
+        router.setUpstreamRoots(wsRoots);
+      }
+
       const client = await router.ensureIdeaClient();
       if (!client) {
         clearAll();
@@ -578,11 +579,15 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
         const remainingMs = deadlineMs - Date.now();
         if (remainingMs < 800) break;
         const batchTimeout = Math.min(baseLintTimeout, Math.max(1_000, remainingMs - 400));
-        const lintRes = await router.callCuratedTool('idea_diagnostics', {
-          files: batchFiles,
-          min_severity: 'error',
-          timeout: batchTimeout,
-        });
+        const lintRes = await router.callCuratedTool(
+          'idea_diagnostics',
+          {
+            files: batchFiles,
+            min_severity: 'error',
+            timeout: batchTimeout,
+          },
+          { deadlineMs },
+        );
         const batchErrors = extractLintErrorsFromToolResult(lintRes);
         if (batchErrors && batchErrors.length > 0) {
           allErrors.push(...batchErrors);
@@ -592,7 +597,9 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       clearAll();
       return { decision: 'stop' };
     } finally {
-      await router.close().catch(() => {});
+      if (router) {
+        await router.close().catch(() => {});
+      }
     }
 
     if (allErrors.length === 0) {
