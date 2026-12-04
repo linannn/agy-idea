@@ -41,6 +41,28 @@ const IDE_PREFIX_PRIORITY = [
 ];
 
 const realpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+const pluginConfigCache = new Map();
+
+export function readPluginConfig(dataDir = resolveDataDir()) {
+  const cfgPath = join(dataDir, 'config.json');
+  try {
+    const st = statSync(cfgPath);
+    const cached = pluginConfigCache.get(cfgPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.data;
+    }
+    const parsed = JSON.parse(readFileSync(cfgPath, 'utf-8'));
+    const data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (pluginConfigCache.size >= 32) {
+      pluginConfigCache.clear();
+    }
+    pluginConfigCache.set(cfgPath, { mtimeMs: st.mtimeMs, size: st.size, data });
+    return data;
+  } catch {
+    pluginConfigCache.delete(cfgPath);
+    return {};
+  }
+}
 
 export function resolveDataDir(env = process.env) {
   const raw = (env.PLUGIN_DATA || '').trim();

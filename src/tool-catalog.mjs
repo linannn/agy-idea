@@ -1,6 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
-import { isVirtualIdePath, resolveDataDir, toProjectRelativePath } from './discovery.mjs';
+import { isAbsolute } from 'node:path';
+import {
+  inferProjectRootFromPath,
+  isVirtualIdePath,
+  readPluginConfig,
+  resolveDataDir,
+  toProjectRelativePath,
+} from './discovery.mjs';
 
 /**
  * Upstream IDEA tools that MUST NEVER be exposed or invoked through agy-idea,
@@ -330,9 +335,10 @@ function cleanUndefined(obj) {
 
 function normalizePathArray(projectRoot, arr) {
   if (!Array.isArray(arr)) return undefined;
-  return arr
+  const normalized = arr
     .filter((item) => typeof item === 'string' && item.trim())
     .map((item) => toProjectRelativePath(projectRoot, item));
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 export const CORE_TOOL_DEFINITIONS = [
@@ -837,8 +843,13 @@ export const CORE_TOOL_DEFINITIONS = [
     },
     extractPathHints(args) {
       const hints = [];
-      if (typeof args?.filePath === 'string') hints.push(args.filePath);
-      if (typeof args?.workingDirectory === 'string' && isAbsolute(args.workingDirectory)) {
+      if (typeof args?.filePath === 'string' && args.filePath.trim()) {
+        hints.push(args.filePath);
+      } else if (
+        typeof args?.workingDirectory === 'string'
+        && isAbsolute(args.workingDirectory)
+        && inferProjectRootFromPath(args.workingDirectory)
+      ) {
         hints.push(args.workingDirectory);
       }
       return hints;
@@ -926,8 +937,13 @@ export const DEBUGGER_CORE_TOOL_DEFINITIONS = [
     },
     extractPathHints(args) {
       const hints = [];
-      if (typeof args?.filePath === 'string' && args.filePath.trim()) hints.push(args.filePath);
-      if (typeof args?.workingDirectory === 'string' && isAbsolute(args.workingDirectory)) {
+      if (typeof args?.filePath === 'string' && args.filePath.trim()) {
+        hints.push(args.filePath);
+      } else if (
+        typeof args?.workingDirectory === 'string'
+        && isAbsolute(args.workingDirectory)
+        && inferProjectRootFromPath(args.workingDirectory)
+      ) {
         hints.push(args.workingDirectory);
       }
       return hints;
@@ -1161,15 +1177,8 @@ export function resolveDebuggerMode(env = process.env, dataDir = resolveDataDir(
   if (rawEnv === '0' || rawEnv === 'false' || rawEnv === 'off') {
     return 'off';
   }
-  const cfgPath = join(dataDir, 'config.json');
-  try {
-    if (existsSync(cfgPath)) {
-      const cfg = JSON.parse(readFileSync(cfgPath, 'utf-8'));
-      if (cfg?.debugger === true || cfg?.debugger === 'core') return 'core';
-    }
-  } catch {
-    // ignore invalid user config
-  }
+  const cfg = readPluginConfig(dataDir);
+  if (cfg?.debugger === true || cfg?.debugger === 'core') return 'core';
   return 'off';
 }
 

@@ -14,7 +14,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalizePath, inferProjectRootFromPath, pathsEqual, resolveDataDir } from './discovery.mjs';
+import { canonicalizePath, inferProjectRootFromPath, pathsEqual, readPluginConfig, resolveDataDir } from './discovery.mjs';
 
 const JVM_SOURCE_EXTENSIONS = new Set(['.java', '.kt', '.kts', '.scala', '.groovy']);
 const EDIT_TOOL_NAMES = new Set([
@@ -355,15 +355,8 @@ function isStopGuardEnabled(env, dataDir) {
   const raw = String(env.AGY_IDEA_STOP_GUARD || '').trim().toLowerCase();
   if (raw === '0' || raw === 'false' || raw === 'off') return false;
   if (raw === '1' || raw === 'true' || raw === 'on') return true;
-  const cfgPath = join(dataDir, 'config.json');
-  try {
-    if (existsSync(cfgPath)) {
-      const cfg = JSON.parse(readFileSync(cfgPath, 'utf-8'));
-      if (cfg?.stopGuard === false) return false;
-    }
-  } catch {
-    // ignore
-  }
+  const cfg = readPluginConfig(dataDir);
+  if (cfg?.stopGuard === false) return false;
   return true;
 }
 

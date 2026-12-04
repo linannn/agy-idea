@@ -62,12 +62,18 @@ function isRecoverableConnectionError(err) {
 async function runWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
   let nextIdx = 0;
+  let aborted = false;
   const workerCount = Math.min(Math.max(1, concurrency), items.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
+      while (!aborted && nextIdx < items.length) {
         const idx = nextIdx++;
-        results[idx] = await worker(items[idx], idx);
+        try {
+          results[idx] = await worker(items[idx], idx);
+        } catch (err) {
+          aborted = true;
+          throw err;
+        }
       }
     }),
   );
@@ -93,6 +99,7 @@ export class IdeaBridgeRouter {
       : OPEN_PROJECTS_CACHE_TTL_MS;
     this.client = null;
     this._connectingClientPromise = null;
+    this._retiredClients = new Set();
     this._closeEpoch = 0;
     this.knownOpenProjects = [];
     this.knownOpenProjectsUpdatedAt = 0;
@@ -322,6 +329,7 @@ export class IdeaBridgeRouter {
       }
     }
 
+    const callCloseEpoch = this._closeEpoch;
     let client = await this.ensureIdeaClient();
     if (!client) {
       const explicitUrl = String(this.env.AGY_IDEA_MCP_URL || '').trim();
@@ -357,6 +365,9 @@ export class IdeaBridgeRouter {
     const executeWithRoot = async (activeClient, projectRoot, { probeFirstOnBatch = false } = {}) => {
       const steps = toolDef.buildSteps(rawArgs || {}, projectRoot);
       const runOneStep = async (step) => {
+        if (this._closeEpoch !== callCloseEpoch) {
+          throw new Error('IDEA MCP bridge was closed during request.');
+        }
         assertUpstreamToolAllowed(step.tool);
         const callArgs = { ...step.args };
         if (projectRoot && !callArgs.projectPath) {
@@ -444,10 +455,21 @@ export class IdeaBridgeRouter {
           content: [{ type: 'text', text: `[agy-idea] IDEA MCP call failed: ${connErr.message}` }],
         };
       }
-      // Connection dropped or IDEA changed port — only reset if this failed client is still the active instance
+      // Connection dropped or IDEA changed port — gracefully retire failed client without killing healthy sibling requests
       if (this.client === client) {
         this.client = null;
         this._setKnownOpenProjects([]);
+        for (const c of this._retiredClients) {
+          if (c._closed) this._retiredClients.delete(c);
+        }
+        this._retiredClients.add(client);
+        client.retire();
+      }
+      if (this._closeEpoch !== callCloseEpoch) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '[agy-idea] IDEA MCP bridge was closed during request.' }],
+        };
       }
       if (!canReplayOnDisconnect && connErr.code !== 'ECONNREFUSED') {
         return {
@@ -458,6 +480,12 @@ export class IdeaBridgeRouter {
               text: `[agy-idea] Connection to IntelliJ IDEA dropped during "${toolName}" (${connErr.message}). Not auto-replaying to avoid duplicate execution.`,
             },
           ],
+        };
+      }
+      if (deadlineMs !== null && deadlineMs - Date.now() < 600) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `[agy-idea] IDEA MCP reconnect skipped: time budget exhausted (${connErr.message}).` }],
         };
       }
       client = await this.ensureIdeaClient();
@@ -495,6 +523,12 @@ export class IdeaBridgeRouter {
 
         const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
         if (targetProjectPath && targetProjectPath !== initialRoot) {
+          if (this._closeEpoch !== callCloseEpoch) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: '[agy-idea] IDEA MCP bridge was closed during request.' }],
+            };
+          }
           if (deadlineMs !== null && deadlineMs - Date.now() < 400) {
             return {
               isError: true,
@@ -623,9 +657,12 @@ export class IdeaBridgeRouter {
     this._closeEpoch++;
     const current = this.client;
     this.client = null;
+    const toClose = [...this._retiredClients];
+    this._retiredClients.clear();
     if (current) {
-      await current.close();
+      toClose.push(current);
     }
+    await Promise.all(toClose.map((c) => c.close().catch(() => {})));
   }
 }
 
@@ -633,6 +670,7 @@ export function startStdioMcpServer({
   input = process.stdin,
   output = process.stdout,
   env = process.env,
+  rootsTimeoutMs = 300,
 } = {}) {
   const router = new IdeaBridgeRouter({ env });
   let framingMode = null; // 'ndjson' | 'content-length'
@@ -686,7 +724,7 @@ export function startStdioMcpServer({
     // Only unblock waiting tools/call on timeout; keep pendingUpstreamRequests so late responses still update roots
     const timer = setTimeout(() => {
       finishRoots();
-    }, 300);
+    }, rootsTimeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
     if (pendingUpstreamRequests.size >= 64) {
       const oldestKey = pendingUpstreamRequests.keys().next().value;
@@ -779,8 +817,10 @@ export function startStdioMcpServer({
         const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
         if (pendingRootsPromise && !(typeof toolArgs.projectPath === 'string' && toolArgs.projectPath.trim())) {
           await pendingRootsPromise;
+          if (shutdownStarted) return;
         }
         const result = await router.callCuratedTool(toolName, toolArgs);
+        if (shutdownStarted && input !== process.stdin) return;
         writeMessage({ jsonrpc: '2.0', id, result });
         return;
       }
@@ -815,14 +855,36 @@ export function startStdioMcpServer({
     }
   };
 
-  const finalizeShutdown = () => {
-    if (shutdownStarted) return;
-    shutdownStarted = true;
+  const cleanupPendingRoots = () => {
     for (const entry of [...pendingRootsHandlers.values()]) {
       entry.finish();
     }
+  };
+
+  const finalizeShutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    cleanupPendingRoots();
     router.close().finally(() => {
-      if (input === process.stdin) process.exit(0);
+      if (input !== process.stdin) return;
+      if (output.destroyed || output.writableEnded) {
+        process.exit(0);
+        return;
+      }
+      let exited = false;
+      const exitNow = () => {
+        if (exited) return;
+        exited = true;
+        clearTimeout(forceExit);
+        process.exit(0);
+      };
+      const forceExit = setTimeout(exitNow, 250);
+      if (typeof forceExit.unref === 'function') forceExit.unref();
+      try {
+        output.write('', exitNow);
+      } catch {
+        exitNow();
+      }
     });
   };
 
@@ -930,7 +992,14 @@ export function startStdioMcpServer({
     process.on('SIGTERM', finalizeShutdown);
   }
 
-  return { router, close: () => router.close() };
+  return {
+    router,
+    close: () => {
+      shutdownStarted = true;
+      cleanupPendingRoots();
+      return router.close();
+    },
+  };
 }
 
 const isMain = Boolean(process.argv[1] && pathsEqual(process.argv[1], fileURLToPath(import.meta.url)));

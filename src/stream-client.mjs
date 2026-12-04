@@ -69,10 +69,36 @@ export class StreamableHttpClient {
     this._nextId = 1;
     this._sessionEpoch = 0;
     this._closeEpoch = 0;
+    this._closed = false;
+    this._retired = false;
     this._connectingPromise = null;
+    this._activeRequests = new Set();
+  }
+
+  _assertUsable(allowRetiredInFlight = false) {
+    if (this._closed || (!allowRetiredInFlight && this._retired)) {
+      throw new Error('IDEA MCP client closed');
+    }
+  }
+
+  _releaseActiveRequest(req) {
+    if (req) this._activeRequests.delete(req);
+    if (this._retired && !this._closed && this._activeRequests.size === 0) {
+      this.close().catch(() => {});
+    }
+  }
+
+  retire() {
+    if (this._closed || this._retired) return;
+    this._retired = true;
+    this._closeEpoch++;
+    if (this._activeRequests.size === 0) {
+      this.close().catch(() => {});
+    }
   }
 
   async connect(timeoutMs = DEFAULT_PROBE_TIMEOUT_MS) {
+    this._assertUsable();
     if (this.initialized) return this.serverInfo;
     if (this._connectingPromise) return this._connectingPromise;
 
@@ -92,11 +118,12 @@ export class StreamableHttpClient {
           timeoutMs,
           { allowSessionRetry: false },
         );
-        if (this._closeEpoch !== connectEpoch) {
-          await this._sendDeleteSession(this.sessionId);
+        if (this._closed || this._retired || this._closeEpoch !== connectEpoch) {
+          const orphanSid = this.sessionId;
           this.sessionId = null;
           this.initialized = false;
-          throw new Error('IDEA MCP client closed during connect');
+          await this._sendDeleteSession(orphanSid);
+          throw new Error('IDEA MCP client closed');
         }
         if (typeof initRes?.protocolVersion === 'string' && initRes.protocolVersion.trim()) {
           this.protocolVersion = initRes.protocolVersion.trim();
@@ -106,18 +133,23 @@ export class StreamableHttpClient {
 
         // Fire notifications/initialized per MCP spec before marking initialized so concurrent callers await _connectingPromise
         await this._sendNotification('notifications/initialized', {}, Math.max(timeoutMs, 500));
-        if (this._closeEpoch !== connectEpoch) {
-          await this._sendDeleteSession(this.sessionId);
+        if (this._closed || this._retired || this._closeEpoch !== connectEpoch) {
+          const orphanSid = this.sessionId;
           this.sessionId = null;
           this.initialized = false;
-          throw new Error('IDEA MCP client closed during connect');
+          await this._sendDeleteSession(orphanSid);
+          throw new Error('IDEA MCP client closed');
         }
         this._sessionEpoch++;
         this.initialized = true;
         return this.serverInfo;
       } catch (err) {
+        const failedSid = this.sessionId;
         this.initialized = false;
         this.sessionId = null;
+        if (failedSid) {
+          await this._sendDeleteSession(failedSid).catch(() => {});
+        }
         throw err;
       } finally {
         this._connectingPromise = null;
@@ -128,13 +160,17 @@ export class StreamableHttpClient {
   }
 
   async listTools(timeoutMs = 5_000) {
+    this._assertUsable();
     await this.connect();
+    this._assertUsable();
     const res = await this._sendRpcRequest('tools/list', {}, timeoutMs);
     return Array.isArray(res?.tools) ? res.tools : [];
   }
 
   async callTool(name, args = {}, timeoutMs = DEFAULT_CALL_TIMEOUT_MS) {
+    this._assertUsable();
     await this.connect();
+    this._assertUsable();
     return this._sendRpcRequest(
       'tools/call',
       { name, arguments: args },
@@ -178,14 +214,25 @@ export class StreamableHttpClient {
   }
 
   async close() {
+    this._closed = true;
+    this._retired = true;
     this._closeEpoch++;
     const sid = this.sessionId;
     this.initialized = false;
     this.sessionId = null;
+    for (const activeReq of [...this._activeRequests]) {
+      try {
+        activeReq.destroy(new Error('IDEA MCP client closed'));
+      } catch {
+        // ignore destroy failure
+      }
+    }
+    this._activeRequests.clear();
     await this._sendDeleteSession(sid);
   }
 
   async _sendNotification(method, params = {}, timeoutMs = 1_000) {
+    this._assertUsable();
     const body = JSON.stringify({
       jsonrpc: '2.0',
       method,
@@ -203,23 +250,27 @@ export class StreamableHttpClient {
       headers['mcp-protocol-version'] = this.protocolVersion;
     }
 
+    const reqCloseEpoch = this._closeEpoch;
     await new Promise((resolve, reject) => {
       let settled = false;
+      let req;
       const finishResolve = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this._releaseActiveRequest(req);
         resolve();
       };
       const finishReject = (err) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this._releaseActiveRequest(req);
         reject(err);
       };
 
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
-      const req = transport.request(
+      req = transport.request(
         this.parsedUrl,
         {
           method: 'POST',
@@ -230,7 +281,7 @@ export class StreamableHttpClient {
           const statusCode = res.statusCode || 500;
           if (statusCode >= 200 && statusCode < 300) {
             const newSid = res.headers['mcp-session-id'];
-            if (typeof newSid === 'string' && newSid.trim()) {
+            if (this._closeEpoch === reqCloseEpoch && typeof newSid === 'string' && newSid.trim()) {
               this.sessionId = newSid.trim();
             }
             res.resume();
@@ -252,6 +303,7 @@ export class StreamableHttpClient {
           }
         },
       );
+      this._activeRequests.add(req);
       const timer = setTimeout(() => {
         req.destroy(new Error(`Notification ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
@@ -261,30 +313,49 @@ export class StreamableHttpClient {
   }
 
   async _sendRpcRequest(method, params = {}, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, { allowSessionRetry = true } = {}) {
+    this._assertUsable();
+    const startMs = Date.now();
+    const usedCloseEpoch = this._closeEpoch;
     const usedEpoch = this._sessionEpoch;
     const usedSessionId = this.sessionId;
     try {
       return await this._sendRpcRequestOnce(method, params, timeoutMs);
     } catch (err) {
       // Per MCP Streamable HTTP spec, HTTP 404 (or 400 invalid session) indicates expired session on IDE restart.
-      // Guard reset so concurrent 404s coalesce onto one reconnect instead of clobbering a freshly recovered session.
+      // Guard with _closed/_retired/_closeEpoch and _sessionEpoch so closed/retired clients never resurrect.
       if (
         allowSessionRetry
+        && !this._closed
+        && !this._retired
+        && this._closeEpoch === usedCloseEpoch
         && err instanceof McpHttpStatusError
         && (err.statusCode === 404 || (err.statusCode === 400 && /session/i.test(err.bodyText)))
       ) {
+        const remainingBeforeConnect = timeoutMs - (Date.now() - startMs);
+        if (remainingBeforeConnect < 350) {
+          throw err;
+        }
         if (!this._connectingPromise && this._sessionEpoch === usedEpoch && this.sessionId === usedSessionId) {
           this.initialized = false;
           this.sessionId = null;
         }
-        await this.connect(Math.min(Math.max(timeoutMs, 1_500), 3_000));
-        return this._sendRpcRequestOnce(method, params, timeoutMs);
+        const reconnectTimeout = Math.min(remainingBeforeConnect, 3_000);
+        await this.connect(reconnectTimeout);
+        if (this._closed || this._retired || this._closeEpoch !== usedCloseEpoch) {
+          throw err;
+        }
+        const remainingAfterConnect = timeoutMs - (Date.now() - startMs);
+        if (remainingAfterConnect < 200) {
+          throw err;
+        }
+        return this._sendRpcRequestOnce(method, params, remainingAfterConnect);
       }
       throw err;
     }
   }
 
   async _sendRpcRequestOnce(method, params, timeoutMs) {
+    this._assertUsable();
     const reqId = this._nextId++;
     const body = JSON.stringify({
       jsonrpc: '2.0',
@@ -305,23 +376,27 @@ export class StreamableHttpClient {
       headers['mcp-protocol-version'] = this.protocolVersion;
     }
 
+    const reqCloseEpoch = this._closeEpoch;
     return new Promise((resolve, reject) => {
       let settled = false;
+      let req;
       const finishResolve = (val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this._releaseActiveRequest(req);
         resolve(val);
       };
       const finishReject = (err) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this._releaseActiveRequest(req);
         reject(err);
       };
 
       const transport = this.parsedUrl.protocol === 'https:' ? https : http;
-      const req = transport.request(
+      req = transport.request(
         this.parsedUrl,
         {
           method: 'POST',
@@ -348,7 +423,7 @@ export class StreamableHttpClient {
           }
 
           const newSid = res.headers['mcp-session-id'];
-          if (typeof newSid === 'string' && newSid.trim()) {
+          if (this._closeEpoch === reqCloseEpoch && typeof newSid === 'string' && newSid.trim()) {
             this.sessionId = newSid.trim();
           }
 
@@ -423,6 +498,7 @@ export class StreamableHttpClient {
         },
       );
 
+      this._activeRequests.add(req);
       const timer = setTimeout(() => {
         req.destroy(new Error(`MCP request ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
@@ -472,8 +548,9 @@ function scoreServerInfo(serverInfo) {
 }
 
 /**
- * Probes candidate IDEA MCP `/stream` URLs concurrently and returns a connected StreamableHttpClient,
- * or `null` if no IDEA MCP server is reachable within `probeTimeoutMs`.
+ * Probes candidate IDEA MCP `/stream` URLs concurrently with priority early-return:
+ * returns immediately as soon as the highest-priority IntelliJ IDEA candidate (score 3) connects
+ * and all higher-priority indices have settled, aborting remaining slow probes cleanly.
  */
 export async function discoverAndConnectIdeaClient({
   env = process.env,
@@ -483,27 +560,61 @@ export async function discoverAndConnectIdeaClient({
   const urls = getCandidateStreamUrls(env);
   if (urls.length === 0) return null;
 
-  const attempts = await Promise.all(
-    urls.map(async (url, index) => {
-      try {
-        const client = new StreamableHttpClient(url, { clientName, env });
-        const serverInfo = await client.connect(probeTimeoutMs);
-        return { ok: true, client, serverInfo, index, score: scoreServerInfo(serverInfo) };
-      } catch {
-        return { ok: false, client: null, index, score: 0 };
+  return new Promise((resolve) => {
+    const results = new Array(urls.length).fill(null);
+    const clients = new Array(urls.length).fill(null);
+    let remaining = urls.length;
+    let settled = false;
+
+    const finishWithWinner = (winnerIndex) => {
+      if (settled) return;
+      settled = true;
+      for (let i = 0; i < clients.length; i++) {
+        if (i !== winnerIndex && clients[i]) {
+          clients[i].close().catch(() => {});
+        }
       }
-    }),
-  );
+      resolve(winnerIndex >= 0 ? clients[winnerIndex] : null);
+    };
 
-  const winners = attempts
-    .filter((a) => a.ok)
-    .sort((a, b) => (b.score - a.score) || (a.index - b.index));
+    const trySettle = () => {
+      if (settled) return;
+      // Early return when highest-priority prefix has settled and an optimal score=3 IntelliJ IDEA won
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r === null) break;
+        if (r.ok && r.score === 3) {
+          finishWithWinner(i);
+          return;
+        }
+      }
+      if (remaining > 0) return;
 
-  if (winners.length === 0) return null;
+      const winners = results
+        .filter((a) => a && a.ok)
+        .sort((a, b) => (b.score - a.score) || (a.index - b.index));
+      finishWithWinner(winners.length > 0 ? winners[0].index : -1);
+    };
 
-  // Cleanly close any secondary sessions if multiple JetBrains IDEs responded
-  for (let i = 1; i < winners.length; i++) {
-    winners[i].client.close().catch(() => {});
-  }
-  return winners[0].client;
+    urls.forEach((url, index) => {
+      (async () => {
+        let client = null;
+        try {
+          client = new StreamableHttpClient(url, { clientName, env });
+          clients[index] = client;
+          const serverInfo = await client.connect(probeTimeoutMs);
+          if (settled) {
+            client.close().catch(() => {});
+            return;
+          }
+          results[index] = { ok: true, client, serverInfo, index, score: scoreServerInfo(serverInfo) };
+        } catch {
+          results[index] = { ok: false, client: null, index, score: 0 };
+        } finally {
+          remaining--;
+          trySettle();
+        }
+      })();
+    });
+  });
 }

@@ -20,6 +20,7 @@ import {
   matchOpenProjectRoot,
   matchOpenProjectRoots,
   parseMcpServerXml,
+  readPluginConfig,
   toProjectRelativePath,
   validateStreamUrl,
 } from '../src/discovery.mjs';
@@ -32,6 +33,7 @@ import {
   CORE_TOOL_DEFINITIONS,
   DEBUGGER_CORE_TOOL_DEFINITIONS,
   getExposedMcpTools,
+  resolveDebuggerMode,
   sliceIdeaNumberedReadResult,
 } from '../src/tool-catalog.mjs';
 
@@ -1996,13 +1998,13 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
 
     // 3. P1-3 + P2-1 + P2-3: Stop deadlineMs clamps HTTP timeout; empty HTTP 200 rejected; close() aborts in-flight connect()
     let mode = 'hang-call';
-    let delayedCloseDeletes = 0;
+    let onSlowInitArrived = null;
+    let releaseSlowInit = null;
     const edgeSrv = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         if (req.method === 'DELETE') {
-          delayedCloseDeletes++;
           res.writeHead(204);
           res.end();
           return;
@@ -2020,11 +2022,13 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
         }
         if (body.method === 'initialize') {
           const reply = () => {
+            if (res.destroyed || res.writableEnded) return;
             res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': 'edge-sid' });
             res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } } }));
           };
           if (mode === 'slow-init') {
-            setTimeout(reply, 80);
+            releaseSlowInit = reply;
+            onSlowInitArrived?.();
           } else {
             reply();
           }
@@ -2058,16 +2062,21 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
       const emptyClient = new StreamableHttpClient(edgeUrl);
       await assert.rejects(() => emptyClient.connect(500), /Empty HTTP 200 response/);
 
-      // P2-3: close() during in-flight connect() must not leave client initialized or leak session
+      // P2-3: close() during in-flight connect() aborts socket immediately and never leaves client initialized
       mode = 'slow-init';
+      const slowArrivedP = new Promise((resolve) => { onSlowInitArrived = resolve; });
       const raceClient = new StreamableHttpClient(edgeUrl);
-      const connectP = raceClient.connect(1_000);
-      await new Promise((r) => setTimeout(r, 20));
+      const connectErrP = raceClient.connect(2_000).catch((e) => e);
+      await slowArrivedP;
+      const tClose = Date.now();
       await raceClient.close();
-      await assert.rejects(() => connectP, /closed during connect/);
+      const connectErr = await connectErrP;
+      assert.ok(connectErr instanceof Error);
+      assert.match(connectErr.message, /IDEA MCP client closed/);
+      assert.ok(Date.now() - tClose < 200, 'close() must abort in-flight connect socket immediately');
       assert.equal(raceClient.initialized, false);
       assert.equal(raceClient.sessionId, null);
-      assert.ok(delayedCloseDeletes >= 1, 'Session acquired during closed connect must be cleaned up with DELETE');
+      releaseSlowInit?.();
     } finally {
       await new Promise((resolve) => edgeSrv.close(resolve));
     }
@@ -2158,6 +2167,7 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
         input,
         output,
         env: { AGY_IDEA_MCP_URL: mockLateRoots.url, PLUGIN_DATA: join(tmp, 'data-late-roots') },
+        rootsTimeoutMs: 40,
       });
       let outBuf = '';
       const rootsReqIds = [];
@@ -2177,7 +2187,7 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
       input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: { roots: { listChanged: true } } } })}\n`);
       input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' })}\n`);
-      await new Promise((r) => setTimeout(r, 340)); // exceed 300ms unblock timeout
+      await new Promise((r) => setTimeout(r, 65)); // exceed 40ms unblock timeout
       assert.equal(rootsReqIds.length, 2);
       // Deliver newer response (seq 2 -> svcB) first, then older stale response (seq 1 -> svcA)
       input.write(`${JSON.stringify({ jsonrpc: '2.0', id: rootsReqIds[1], result: { roots: [{ uri: pathToFileURL(svcB).href }] } })}\n`);
@@ -2197,6 +2207,237 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
     assert.equal(badUrlRes.isError, true);
     assert.match(badUrlRes.content[0].text, /Refusing non-loopback/);
     await badUrlRouter.close();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('16. final seal: close-vs-404 no resurrection, Stop reconnect budget, workingDirectory/empty array bounds, priority early-return probe, config cache', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-seal16-'));
+  const svcA = join(tmp, 'svc-a');
+  const outDir = join(tmp, 'scratch-out');
+  mkdirSync(svcA, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(svcA, 'pom.xml'), '<project/>');
+
+  try {
+    // 1. P1-1 + P1-2 + P2-1: irreversible close (same-tick callTool + close), graceful retire preserving healthy sibling,
+    //    batch >4 disconnect without zombie workers / leaked sessions, and connect() failure DELETE cleanup.
+    let initCount = 0;
+    const activeSessions = new Set();
+    let failNotification = false;
+    let dropOnceTarget = '';
+    let droppedOnce = false;
+    let healthyArrived = null;
+    let releaseHealthy = null;
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'DELETE') {
+          const sid = req.headers['mcp-session-id'];
+          if (sid) activeSessions.delete(sid);
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (body.id === undefined) {
+          if (failNotification) {
+            res.writeHead(500);
+            res.end('init notif boom');
+            return;
+          }
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          initCount++;
+          const sid = `sid-${initCount}`;
+          activeSessions.add(sid);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } } }));
+          return;
+        }
+        const sid = req.headers['mcp-session-id'];
+        if (!sid || !activeSessions.has(sid)) {
+          res.writeHead(404);
+          res.end('Session gone');
+          return;
+        }
+        const q = body.params?.arguments?.q || '';
+        if (dropOnceTarget && q === dropOnceTarget && !droppedOnce) {
+          droppedOnce = true;
+          req.socket.destroy();
+          return;
+        }
+        if (q === 'HEALTHY_SIBLING') {
+          releaseHealthy = () => {
+            if (res.destroyed || res.writableEnded) return;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: 'src/Healthy.java' }], more: false }) }] },
+            }));
+          };
+          healthyArrived?.();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: `src/${q}.java` }], more: false }) }] },
+        }));
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const srvPort = srv.address().port;
+    const srvUrl = `http://127.0.0.1:${srvPort}/stream`;
+    try {
+      // 1a. Same-tick callTool() + close() must NEVER resurrect closed client
+      const client = new StreamableHttpClient(srvUrl);
+      await client.connect(1_000);
+      assert.equal(initCount, 1);
+
+      const sameTickErrP = client.callTool('search_symbol', { q: 'SameTick' }).catch((e) => e);
+      await client.close();
+      const sameTickErr = await sameTickErrP;
+      assert.ok(sameTickErr instanceof Error);
+      assert.match(sameTickErr.message, /IDEA MCP client closed/);
+      assert.equal(initCount, 1, 'Same-tick close() must never allow callTool() to resurrect client');
+      assert.equal(client.initialized, false);
+      assert.equal(activeSessions.size, 0);
+
+      // 1b. Failed notifications/initialized during connect() cleans up its freshly acquired session via DELETE
+      failNotification = true;
+      const failNotifClient = new StreamableHttpClient(srvUrl);
+      await assert.rejects(() => failNotifClient.connect(1_000), /HTTP 500/);
+      assert.equal(activeSessions.size, 0, 'connect() failure after initialize must DELETE orphan session');
+      failNotification = false;
+
+      // 1c. Concurrent Request A (ECONNRESET) + Healthy Request B: retiring old client MUST NOT kill Healthy B,
+      //     and once B finishes, old session is cleanly deleted via DELETE.
+      const sibRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: srvUrl, PLUGIN_DATA: join(tmp, 'data-sib') },
+      });
+      await sibRouter.ensureIdeaClient();
+      const healthyArrivedP = new Promise((resolve) => { healthyArrived = resolve; });
+      const healthyCallP = sibRouter.callCuratedTool('idea_search_symbol', { q: 'HEALTHY_SIBLING', projectPath: svcA });
+      await healthyArrivedP;
+
+      dropOnceTarget = 'DROP_ME';
+      droppedOnce = false;
+      const droppedCallRes = await sibRouter.callCuratedTool('idea_search_symbol', { q: 'DROP_ME', projectPath: svcA });
+      assert.ok(!droppedCallRes.isError, 'Dropped Request A should recover on fresh client');
+      releaseHealthy();
+      const healthyCallRes = await healthyCallP;
+      assert.ok(!healthyCallRes.isError, 'Healthy sibling Request B must NOT be killed when A retires old client');
+      await sibRouter.close();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(activeSessions.size, 0, 'Both retired and active sessions must be cleanly deleted');
+
+      // 1d. Batch >4 queries with 1 disconnect: abort flag stops remaining workers, zero zombie sessions leaked
+      const batchRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: srvUrl, PLUGIN_DATA: join(tmp, 'data-batch-drop') },
+      });
+      await batchRouter.ensureIdeaClient();
+      const initsBeforeBatch = initCount;
+      dropOnceTarget = 'Q1';
+      droppedOnce = false;
+      const batchDropRes = await batchRouter.callCuratedTool('idea_search_symbol', {
+        queries: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6'],
+        projectPath: svcA,
+      });
+      assert.ok(!batchDropRes.isError);
+      assert.equal(JSON.parse(batchDropRes.content[0].text).results.length, 6);
+      assert.equal(initCount, initsBeforeBatch + 1, 'Batch recovery must create exactly 1 replacement session (no zombie resurrection)');
+      await batchRouter.close();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(activeSessions.size, 0, 'No leaked sessions after batch disconnect recovery and router.close()');
+
+      // 1e. P2-2: Stop deadlineMs skips disconnect reconnect when < 600ms budget remains
+      const budgetRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: srvUrl, PLUGIN_DATA: join(tmp, 'data-budget') },
+      });
+      await budgetRouter.ensureIdeaClient();
+      const initsBeforeBudget = initCount;
+      dropOnceTarget = 'BUDGET_DROP';
+      droppedOnce = false;
+      const budgetRes = await budgetRouter.callCuratedTool(
+        'idea_search_symbol',
+        { q: 'BUDGET_DROP', projectPath: svcA },
+        { deadlineMs: Date.now() + 250 },
+      );
+      assert.equal(budgetRes.isError, true);
+      assert.match(budgetRes.content[0].text, /time budget exhausted/);
+      assert.equal(initCount, initsBeforeBudget, 'Must not reconnect when Stop deadlineMs < 600ms');
+      await budgetRouter.close();
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    // 2. P2-3: Non-JVM workingDirectory must NOT hijack upstreamRoots; empty paths/filesToRebuild omit param
+    const mockTools = await startMockIdeaServer({ openProjects: [svcA] });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mockTools.url, PLUGIN_DATA: join(tmp, 'data-args') },
+      });
+      router.setUpstreamRoots([pathToFileURL(svcA).href]);
+
+      const runRes = await router.callCuratedTool('idea_execute_run', {
+        configurationName: 'DemoApp',
+        workingDirectory: outDir, // non-JVM scratch dir
+      });
+      assert.ok(!runRes.isError, 'Non-JVM workingDirectory must not override valid upstreamRoots');
+      assert.equal(mockTools.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+
+      await router.callCuratedTool('idea_search_symbol', { q: 'Foo', paths: [], projectPath: svcA });
+      assert.equal('paths' in mockTools.recordedCalls.at(-1).args, false, 'Empty paths: [] must be omitted');
+
+      await router.callCuratedTool('idea_build_project', { filesToRebuild: [], projectPath: svcA });
+      assert.equal('filesToRebuild' in mockTools.recordedCalls.at(-1).args, false, 'Empty filesToRebuild: [] must be omitted');
+      await router.close();
+    } finally {
+      await mockTools.close();
+    }
+
+    // 3. Global Optimization #1: Priority early-return discovery returns immediately when primary IDEA connects,
+    //    without waiting for a hanging secondary port to time out.
+    const fastIdea = await startMockIdeaServer({ openProjects: [svcA], serverName: 'IntelliJ IDEA MCP Server' });
+    const hangServer = http.createServer(() => {
+      // Intentionally hang forever without replying
+    });
+    await new Promise((resolve) => hangServer.listen(0, '127.0.0.1', resolve));
+    const hangPort = hangServer.address().port;
+    try {
+      const t0 = Date.now();
+      const discovered = await discoverAndConnectIdeaClient({
+        env: { AGY_IDEA_PORTS: `${fastIdea.port},${hangPort}` },
+        probeTimeoutMs: 2_000,
+      });
+      const elapsed = Date.now() - t0;
+      assert.ok(discovered, 'Should discover fast primary IDEA port');
+      assert.equal(discovered.parsedUrl.port, String(fastIdea.port));
+      assert.ok(elapsed < 400, `Early-return discovery must not wait for hanging secondary port (elapsed=${elapsed}ms)`);
+      await discovered.close();
+    } finally {
+      await fastIdea.close();
+      await new Promise((resolve) => hangServer.close(resolve));
+    }
+
+    // 4. Global Optimization #2: readPluginConfig mtime/size cache reloads cleanly on file update
+    const cfgDir = join(tmp, 'cfg-cache');
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgFile = join(cfgDir, 'config.json');
+    writeFileSync(cfgFile, JSON.stringify({ debugger: true }));
+    assert.equal(readPluginConfig(cfgDir).debugger, true);
+    assert.equal(resolveDebuggerMode({}, cfgDir), 'core');
+    writeFileSync(cfgFile, JSON.stringify({ debugger: false, stopGuard: false }));
+    assert.equal(readPluginConfig(cfgDir).stopGuard, false);
+    assert.equal(resolveDebuggerMode({}, cfgDir), 'off');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
