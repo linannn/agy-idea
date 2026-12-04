@@ -60,7 +60,7 @@ export class StreamableHttpClient {
     });
     this.endpointUrl = this.parsedUrl.href;
     this.clientName = options.clientName || 'agy-idea';
-    this.clientVersion = options.clientVersion || '1.0.0';
+    this.clientVersion = options.clientVersion || '1.1.0';
     this.sessionId = null;
     this.protocolVersion = DEFAULT_PROTOCOL_VERSION;
     this.serverInfo = null;
