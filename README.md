@@ -127,7 +127,7 @@ Configure via environment variables or `$PLUGIN_DATA/config.json`:
 
 ```bash
 npm test              # Isolated 16-suite test runner + real IDEA 2026.2.1 schema contract check
-npm run validate      # Run `agy plugin validate --strict .`
+npm run validate      # Run `agy plugin validate --strict .` against staged plugin bundle
 npm run install-plugin
 ```
 

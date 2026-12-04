@@ -31,6 +31,6 @@
   "scripts": {
     "test": "node test/test-suite.mjs",
     "install-plugin": "node scripts/install-plugin.mjs",
-    "validate": "agy plugin validate --strict ."
+    "validate": "node scripts/install-plugin.mjs --validate"
   }
 }

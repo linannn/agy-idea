@@ -125,7 +125,7 @@ npm run install-plugin
 
 ```bash
 npm test              # 运行 16 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
-npm run validate      # 执行 `agy plugin validate --strict .`
+npm run validate      # 在临时白名单目录执行 `agy plugin validate --strict .`
 npm run install-plugin
 ```
 
