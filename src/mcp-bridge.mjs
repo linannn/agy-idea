@@ -24,7 +24,7 @@ import {
 } from './tool-catalog.mjs';
 
 const BRIDGE_NAME = 'agy-idea';
-const BRIDGE_VERSION = '1.1.0';
+const BRIDGE_VERSION = '1.1.1';
 const DEFAULT_INTERACTIVE_PROBE_TIMEOUT_MS = 1_000;
 const BATCH_CONCURRENCY = 4;
 const OPEN_PROJECTS_CACHE_TTL_MS = 30_000;
