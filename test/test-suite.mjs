@@ -2442,3 +2442,276 @@ test('16. final seal: close-vs-404 no resurrection, Stop reconnect budget, worki
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('17. review fixes: Stop guard retains unresolved errors across continuations, and ensureIdeaClient coalesces in-flight 404 reconnects', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-review17-'));
+  const dataDir = join(tmp, 'plugin-data');
+  const projDir = join(tmp, 'java-app');
+  const fileA = join(projDir, 'src', 'A.java');
+  const fileB = join(projDir, 'src', 'B.java');
+  mkdirSync(dirname(fileA), { recursive: true });
+  writeFileSync(join(projDir, 'pom.xml'), '<project/>');
+  writeFileSync(fileA, 'public class A { badA(); }');
+  writeFileSync(fileB, 'public class B { badB(); }');
+
+  // 1. I01: Stop guard retains still-errored files across continuations (partial fix, no-edit retry, new turn isolation)
+  const mock = await startMockIdeaServer({
+    openProjects: [projDir],
+    lintProblemsByRelPath: {
+      'src/A.java': [{ severity: 'ERROR', description: 'badA missing', line: 1, column: 18 }],
+      'src/B.java': [{ severity: 'ERROR', description: 'badB missing', line: 1, column: 18 }],
+    },
+  });
+  const env = {
+    AGY_IDEA_MCP_URL: mock.url,
+    PLUGIN_DATA: dataDir,
+    AGY_IDEA_MAX_CONTINUATIONS: '3',
+  };
+
+  try {
+    // 1a. A and B both fail -> first Stop bounces both -> continuation edits & fixes ONLY A -> second Stop must still check B and bounce
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+      { env },
+    );
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+      { env },
+    );
+    const stop1 = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(stop1.decision, 'continue');
+    assert.match(stop1.reason, /src\/A\.java:1:18/);
+    assert.match(stop1.reason, /src\/B\.java:1:18/);
+    assert.deepEqual([...mock.recordedCalls.at(-1).args.files].sort(), ['src/A.java', 'src/B.java']);
+
+    mock.setLintProblems({
+      'src/A.java': [],
+      'src/B.java': [{ severity: 'ERROR', description: 'badB missing', line: 1, column: 18 }],
+    });
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+      { env },
+    );
+    const stop2 = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+      { env },
+    );
+    assert.equal(stop2.decision, 'continue', 'Must still bounce when B remains broken after fixing only A');
+    assert.doesNotMatch(stop2.reason, /src\/A\.java/);
+    assert.match(stop2.reason, /src\/B\.java:1:18/);
+    assert.deepEqual([...mock.recordedCalls.at(-1).args.files].sort(), ['src/A.java', 'src/B.java']);
+
+    // Continuation 2 fixes B -> third Stop checks only remaining unresolved file B and passes cleanly
+    mock.setLintProblems({ 'src/A.java': [], 'src/B.java': [] });
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+      { env },
+    );
+    const stop3 = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+      { env },
+    );
+    assert.equal(stop3.decision, 'stop');
+    assert.deepEqual(mock.recordedCalls.at(-1).args.files, ['src/B.java']);
+
+    // 1b. Continuation with ZERO new JVM edits still rechecks carried pendingFiles and honors MAX_CONTINUATIONS
+    mock.setLintProblems({
+      'src/B.java': [{ severity: 'ERROR', description: 'badB still broken', line: 1, column: 18 }],
+    });
+    const envCap2 = { ...env, AGY_IDEA_MAX_CONTINUATIONS: '2' };
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01-noedit', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+      { env: envCap2 },
+    );
+    const noEditBounce1 = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01-noedit', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env: envCap2 },
+    );
+    assert.equal(noEditBounce1.decision, 'continue');
+
+    const noEditBounce2 = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01-noedit', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+      { env: envCap2 },
+    );
+    assert.equal(noEditBounce2.decision, 'continue', 'Must recheck pending error file even if agent made no edits during continuation');
+    assert.match(noEditBounce2.reason, /src\/B\.java:1:18/);
+
+    const noEditCapped = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01-noedit', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+      { env: envCap2 },
+    );
+    assert.equal(noEditCapped.decision, 'stop', 'Must stop once MAX_CONTINUATIONS cap is reached');
+
+    // 1c. Fresh user turn (continuationActive: false) ignores prior turn pendingFiles when no new edits occurred
+    await runHookEvent(
+      'PostToolUse',
+      { conversationId: 'conv-i01-newturn', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+      { env: envCap2 },
+    );
+    const prevTurnBounce = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01-newturn', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env: envCap2 },
+    );
+    assert.equal(prevTurnBounce.decision, 'continue');
+    const callsBeforeNewTurn = mock.recordedCalls.length;
+    const freshTurnStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-i01-newturn', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env: envCap2 },
+    );
+    assert.equal(freshTurnStop.decision, 'stop');
+    assert.equal(mock.recordedCalls.length, callsBeforeNewTurn, 'New user turn must not inherit stale pendingFiles');
+  } finally {
+    await mock.close();
+  }
+
+  // 2. I03: Concurrent tool call arriving during in-flight 404 reconnect must reuse client & avoid orphan session leak
+  let initCount = 0;
+  let holdInitNum = 0;
+  let failInitNum = 0;
+  let onHeldInitArrived = null;
+  let releaseHeldInit = null;
+  const activeSessions = new Set();
+
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'DELETE') {
+        const sid = req.headers['mcp-session-id'];
+        if (sid) activeSessions.delete(sid);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+      if (body.id === undefined) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === 'initialize') {
+        const currentInit = ++initCount;
+        const finishInit = () => {
+          if (currentInit === failInitNum) {
+            req.socket.destroy();
+            return;
+          }
+          const sid = `sid-${currentInit}`;
+          activeSessions.add(sid);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } },
+            }),
+          );
+        };
+        if (currentInit === holdInitNum) {
+          releaseHeldInit = finishInit;
+          onHeldInitArrived?.();
+          return;
+        }
+        finishInit();
+        return;
+      }
+      const sid = req.headers['mcp-session-id'];
+      if (!sid || !activeSessions.has(sid)) {
+        res.writeHead(404);
+        res.end('Session expired');
+        return;
+      }
+      const q = body.params?.arguments?.q || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: `src/${q}.java` }], more: false }) }] },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const srvUrl = `http://127.0.0.1:${srv.address().port}/stream`;
+
+  try {
+    // 2a. Coalesce concurrent external callCuratedTool onto in-flight 404 reconnect (exact 2 inits total, 0 leaked sessions)
+    const router = new IdeaBridgeRouter({
+      env: { AGY_IDEA_MCP_URL: srvUrl, PLUGIN_DATA: join(tmp, 'data-i03-a') },
+    });
+    const warm = await router.callCuratedTool('idea_search_symbol', { q: 'Warm', projectPath: projDir });
+    assert.ok(!warm.isError);
+    assert.equal(initCount, 1);
+
+    activeSessions.clear();
+    holdInitNum = 2;
+    const heldArrivedP = new Promise((resolve) => {
+      onHeldInitArrived = resolve;
+    });
+    const call1P = router.callCuratedTool('idea_search_symbol', { q: 'After404', projectPath: projDir });
+    await heldArrivedP;
+
+    const call2P = router.callCuratedTool('idea_search_symbol', { q: 'ConcurrentDuring404', projectPath: projDir });
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseHeldInit();
+
+    const [res1, res2] = await Promise.all([call1P, call2P]);
+    assert.ok(!res1.isError, 'First call triggering 404 reconnect should succeed');
+    assert.ok(!res2.isError, 'Concurrent call during 404 reconnect should succeed');
+    assert.equal(initCount, 2, 'Concurrent call during 404 reconnect must reuse in-flight reconnect without a 3rd initialize');
+
+    await router.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(activeSessions.size, 0, 'router.close() must delete all sessions with zero leaks');
+
+    // 2b. If in-flight 404 reconnect fails, waiting concurrent call retires failed client and recovers via fresh discovery
+    const router2 = new IdeaBridgeRouter({
+      env: { AGY_IDEA_MCP_URL: srvUrl, PLUGIN_DATA: join(tmp, 'data-i03-b') },
+    });
+    const warm2 = await router2.callCuratedTool('idea_search_symbol', { q: 'Warm2', projectPath: projDir });
+    assert.ok(!warm2.isError);
+    const baseInit = initCount;
+
+    activeSessions.clear();
+    holdInitNum = baseInit + 1;
+    failInitNum = baseInit + 1;
+    const heldFailArrivedP = new Promise((resolve) => {
+      onHeldInitArrived = resolve;
+    });
+    const failCall1P = router2.callCuratedTool('idea_search_symbol', { q: 'FirstFail404', projectPath: projDir });
+    await heldFailArrivedP;
+
+    const recoverCall2P = router2.callCuratedTool('idea_search_symbol', { q: 'RecoverCall2', projectPath: projDir });
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseHeldInit();
+
+    const [failRes1, recoverRes2] = await Promise.all([failCall1P, recoverCall2P]);
+    assert.ok(!failRes1.isError, 'First call should recover via router fallback after 404 reconnect fails');
+    assert.ok(!recoverRes2.isError, 'Waiting concurrent call should retire failed client and succeed via fresh client');
+    assert.equal(initCount, baseInit + 2, 'Failed reconnect + shared fresh discovery should take exactly 2 initialize attempts');
+
+    await router2.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(activeSessions.size, 0, 'No leaked sessions after failed-reconnect fallback recovery');
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

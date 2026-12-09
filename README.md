@@ -31,7 +31,7 @@ IntelliJ IDEA 2026.2+ ships with a built-in MCP Server (up to **56 raw tools / ~
 - **Dynamic Discovery, Multi-Session Routing & Silent Offline Mode**: Parses JetBrains `options/mcpServer.xml`, probes active `/stream` endpoints in `<300ms`, isolates per-conversation JVM workspace hints (avoiding cross-session pollution from non-JVM repos), auto-injects `projectPath`, self-heals multi-window `OpenProjects` mismatches, detects disabled bundled plugins (`disabled_plugins.txt`), and sleeps silently when IDEA is closed.
 - **93%+ Schema Token Reduction, Batch Execution & Bidirectional Path Normalization**: Distills 56 raw tools (~31.2K tokens) down to **8 sanitized semantic PSI tools (~2.0K tokens total; 4 high-frequency tools eager ~1.0K tokens, 4 lazy)**, batches concurrent `queries` / `files` in a single MCP call to eliminate serial tool-review latency, automatically converts workspace absolute paths into IDEA project-relative paths, and hard-blocks conflicting write/terminal tools.
 - **External Library Sources & Fernflower Decompiler (`idea_read_decompiled`)**: Cleanly separated from native `read_file`—pair with `idea_search_symbol(include_external: true)` to inspect attached `*-sources.jar!/.../*.java|*.kt`, decompiled `.jar!/.../*.class`, and JDK `jrt://` / `src.zip!/` classes with exact sequential `offset`/`limit` slicing (eliminating IDEA's head+tail mid-file truncation).
-- **Millisecond Auto-Compile Redline Guard (`PostToolUse` + `Stop` Hooks)**: Tracks modified `.java`, `.kt`, `.kts`, `.scala`, and `.groovy` files across native edits, `agy-fast` `apply_edits`, and `idea_rename_symbol`, checking them via IDEA's in-memory PSI compiler (~330ms end-to-end, versus 40s `mvn compile`) right before the agent finishes—bouncing real compilation errors back for immediate repair with strict anti-loop caps.
+- **Millisecond Auto-Compile Redline Guard (`PostToolUse` + `Stop` Hooks)**: Tracks modified `.java`, `.kt`, `.kts`, `.scala`, and `.groovy` files across native edits, `agy-fast` `apply_edits`, and `idea_rename_symbol` target files (including same-name class renames), checking them via IDEA's in-memory PSI compiler (~330ms end-to-end, versus 40s `mvn compile`) right before the agent finishes—bouncing real compilation errors back for immediate repair with strict anti-loop caps (use `idea_build_project` for full cross-module verification when needed).
 
 ---
 
@@ -126,7 +126,7 @@ Configure via environment variables or `$PLUGIN_DATA/config.json`:
 ## Development & Validation
 
 ```bash
-npm test              # Isolated 16-suite test runner + real IDEA 2026.2.1 schema contract check
+npm test              # Isolated 17-suite test runner + real IDEA 2026.2.1 schema contract check
 npm run validate      # Run `agy plugin validate --strict .` against staged plugin bundle
 npm run install-plugin
 ```

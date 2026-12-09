@@ -135,14 +135,57 @@ export class IdeaBridgeRouter {
     this.upstreamRoots = [...new Set(paths)];
   }
 
+  _retireClient(client) {
+    if (!client) return;
+    if (this.client === client) {
+      this.client = null;
+      this._setKnownOpenProjects([]);
+    }
+    for (const c of this._retiredClients) {
+      if (c._closed) this._retiredClients.delete(c);
+    }
+    if (!client._closed) {
+      this._retiredClients.add(client);
+      client.retire();
+    }
+  }
+
   async ensureIdeaClient() {
-    if (this.client && this.client.initialized) {
-      return this.client;
+    const epoch = this._closeEpoch;
+    while (this.client && !this.client._closed && !this.client._retired) {
+      if (this.client.initialized) {
+        return this.client;
+      }
+      const pendingReconnect = this.client._connectingPromise;
+      if (!pendingReconnect) {
+        this._retireClient(this.client);
+        break;
+      }
+      const candidate = this.client;
+      try {
+        await pendingReconnect;
+      } catch {
+        if (this._closeEpoch !== epoch) {
+          return null;
+        }
+        if (this.client === candidate) {
+          this._retireClient(candidate);
+        }
+        continue;
+      }
+      if (this._closeEpoch !== epoch) {
+        return null;
+      }
+      if (this.client === candidate && candidate.initialized && !candidate._closed && !candidate._retired) {
+        return candidate;
+      }
+    }
+    if (this._closeEpoch !== epoch) {
+      return null;
     }
     if (this._connectingClientPromise) {
       return this._connectingClientPromise;
     }
-    const epoch = this._closeEpoch;
     this._connectingClientPromise = discoverAndConnectIdeaClient({
       env: this.env,
       probeTimeoutMs: this.probeTimeoutMs,
@@ -152,6 +195,12 @@ export class IdeaBridgeRouter {
         if (this._closeEpoch !== epoch) {
           connected?.close().catch(() => {});
           return null;
+        }
+        if (!connected) {
+          return null;
+        }
+        if (this.client && this.client !== connected) {
+          this._retireClient(this.client);
         }
         this.client = connected;
         return connected;
@@ -457,13 +506,7 @@ export class IdeaBridgeRouter {
       }
       // Connection dropped or IDEA changed port — gracefully retire failed client without killing healthy sibling requests
       if (this.client === client) {
-        this.client = null;
-        this._setKnownOpenProjects([]);
-        for (const c of this._retiredClients) {
-          if (c._closed) this._retiredClients.delete(c);
-        }
-        this._retiredClients.add(client);
-        client.retire();
+        this._retireClient(client);
       }
       if (this._closeEpoch !== callCloseEpoch) {
         return {

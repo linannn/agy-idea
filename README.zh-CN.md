@@ -31,7 +31,7 @@ IntelliJ IDEA 2026.2+ 原生内置了 MCP Server（IDEA Ultimate 实测暴露多
 - **动态端口发现 + 多会话安全路由 + 离线静默休眠**：自动解析 JetBrains `options/mcpServer.xml` 并在 `<300ms` 内并发探测活跃 `/stream` 端口；按会话隔离记录 JVM 工作区提示（避免并发非 JVM 仓库污染与多工程静默串库）；自动注入 `projectPath`、自愈匹配多窗口 `OpenProjects`；内置 `disabled_plugins.txt` 禁用诊断；未开 IDEA 时静默休眠绝不报错。
 - **实测节省 93%+ Schema Token + 批量执行 + 路径双向兼容**：将 56 个原始工具（~31.2K Token）精炼为 **8 个语义级 PSI 工具（总计 ~2.0K Token；其中 4 个高频工具常驻 Eager 约 ~1.0K Token，其余 4 个默认 Lazy 懒加载）**，支持单次调用并发批量查符号（`queries`）与读依赖（`files`）以压缩串行审核耗时，**自动将模型习惯传入的工作区绝对路径转换为 IDEA 要求的工程相对路径**，永久拉黑冲突写文件/终端工具。
 - **独立语义的二方包源码/反编译读取（`idea_read_decompiled`）**：配合 `idea_search_symbol(include_external: true)` 一键直读 Maven/Gradle 依赖包 `*-sources.jar!/.../*.java|*.kt`、`.jar!/xxx.class` 反编译与 JDK `jrt://` / `src.zip!/` 源码，并在网关层修复 IDEA 原生头尾截断，提供精确顺序 `offset`/`limit` 分页。
-- **330ms 无感编译红线守门员（`PostToolUse` + `Stop` Hooks）**：自动追踪原生编辑、`agy-fast` `apply_edits` 及 `idea_rename_symbol` 修改的 `.java` / `.kt` / `.kts` / `.scala` / `.groovy` 文件，准备收工时若该工程已在 IDEA 打开，后台仅花 **~330ms** 调 IDEA 内存编译器查错（省掉 40 秒 `mvn compile`），发现红线自动打回给 Agent 当场修干净再交卷。
+- **330ms 无感编译红线守门员（`PostToolUse` + `Stop` Hooks）**：自动追踪原生编辑、`agy-fast` `apply_edits` 及 `idea_rename_symbol` 目标文件（含同名类重命名）涉及的 `.java` / `.kt` / `.kts` / `.scala` / `.groovy` 文件，准备收工时若该工程已在 IDEA 打开，后台仅花 **~330ms** 调 IDEA 内存编译器查错（省掉 40 秒 `mvn compile`），发现红线自动打回给 Agent 当场修干净再交卷（跨模块调用方验证可按需调用 `idea_build_project`）。
 
 ---
 
@@ -124,7 +124,7 @@ npm run install-plugin
 ## 开发与验证
 
 ```bash
-npm test              # 运行 16 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
+npm test              # 运行 17 组全隔离测试套件 + IDEA 2026.2.1 真机 Schema 契约校验
 npm run validate      # 在临时白名单目录执行 `agy plugin validate --strict .`
 npm run install-plugin
 ```

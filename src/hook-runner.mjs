@@ -14,7 +14,15 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalizePath, inferProjectRootFromPath, pathsEqual, readPluginConfig, resolveDataDir } from './discovery.mjs';
+import {
+  canonicalizePath,
+  inferProjectRootFromPath,
+  pathsEqual,
+  readPluginConfig,
+  resolveDataDir,
+  toPosixPath,
+  toProjectRelativePath,
+} from './discovery.mjs';
 
 const JVM_SOURCE_EXTENSIONS = new Set(['.java', '.kt', '.kts', '.scala', '.groovy']);
 const EDIT_TOOL_NAMES = new Set([
@@ -317,16 +325,85 @@ function readDirtyLog(dirtyLogFile) {
   return { files, workspacePaths };
 }
 
-function loadContinuationCount(guardFile) {
+function loadGuardState(guardFile) {
   try {
     if (existsSync(guardFile)) {
       const parsed = JSON.parse(readFileSync(guardFile, 'utf-8'));
-      return Number.isInteger(parsed?.continuationCount) ? parsed.continuationCount : 0;
+      const continuationCount = Number.isInteger(parsed?.continuationCount) ? parsed.continuationCount : 0;
+      const pendingFiles = Array.isArray(parsed?.pendingFiles)
+        ? parsed.pendingFiles.filter((f) => typeof f === 'string' && f.trim())
+        : [];
+      const workspacePaths = Array.isArray(parsed?.workspacePaths)
+        ? parsed.workspacePaths.filter((p) => typeof p === 'string' && p.trim())
+        : [];
+      return { continuationCount, pendingFiles, workspacePaths };
     }
   } catch {
     // ignore
   }
-  return 0;
+  return { continuationCount: 0, pendingFiles: [], workspacePaths: [] };
+}
+
+function resolveErroredBatchFiles(batchFiles, batchErrors, projectRoot) {
+  if (!Array.isArray(batchFiles) || batchFiles.length === 0 || !Array.isArray(batchErrors) || batchErrors.length === 0) {
+    return [];
+  }
+  const matched = [];
+  const seen = new Set();
+  const addMatch = (f) => {
+    if (f && !seen.has(f)) {
+      seen.add(f);
+      matched.push(f);
+    }
+  };
+
+  const candidates = batchFiles.map((absPath) => ({
+    absPath,
+    posixAbs: toPosixPath(absPath),
+    relPath: toProjectRelativePath(projectRoot, absPath),
+  }));
+
+  let hasUnmatchedError = false;
+  for (const err of batchErrors) {
+    const rawPath = String(err?.filePath || '').trim();
+    if (!rawPath) {
+      hasUnmatchedError = true;
+      continue;
+    }
+    let hit = false;
+    if (rawPath.startsWith('file://') || isAbsolute(rawPath)) {
+      for (const c of candidates) {
+        if (pathsEqual(c.absPath, rawPath)) {
+          addMatch(c.absPath);
+          hit = true;
+        }
+      }
+      if (!hit) hasUnmatchedError = true;
+      continue;
+    }
+    const normErr = toPosixPath(rawPath).replace(/^\.\//, '');
+    const resolvedFromRoot = projectRoot ? resolve(projectRoot, rawPath) : '';
+    const errCmp = process.platform === 'win32' ? normErr.toLowerCase() : normErr;
+    for (const c of candidates) {
+      const relCmp = process.platform === 'win32' ? c.relPath.toLowerCase() : c.relPath;
+      if ((resolvedFromRoot && pathsEqual(c.absPath, resolvedFromRoot)) || relCmp === errCmp) {
+        addMatch(c.absPath);
+        hit = true;
+      }
+    }
+    if (!hit) {
+      for (const c of candidates) {
+        const absCmp = process.platform === 'win32' ? c.posixAbs.toLowerCase() : c.posixAbs;
+        if (absCmp.endsWith(`/${errCmp}`)) {
+          addMatch(c.absPath);
+          hit = true;
+        }
+      }
+    }
+    if (!hit) hasUnmatchedError = true;
+  }
+
+  return hasUnmatchedError || matched.length === 0 ? [...batchFiles] : matched;
 }
 
 function maybePruneStaleFiles(dirPath) {
@@ -501,12 +578,11 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
     }
 
     const continuationActive = Boolean(payload?.continuationActive || payload?.stop_hook_active);
-    if (!existsSync(dirtyLogFile)) {
-      if (!continuationActive) rmSync(guardFile, { force: true });
-      return { decision: 'stop' };
-    }
-
-    const continuationCount = continuationActive ? loadContinuationCount(guardFile) : 0;
+    const guardState = continuationActive
+      ? loadGuardState(guardFile)
+      : { continuationCount: 0, pendingFiles: [], workspacePaths: [] };
+    const continuationCount = guardState.continuationCount;
+    const carriedFiles = guardState.pendingFiles;
 
     // 2. Hard loop cap across consecutive forced continuations in the same user turn
     const maxContinuations = Math.max(1, Number.parseInt(String(env.AGY_IDEA_MAX_CONTINUATIONS || '2'), 10) || 2);
@@ -515,9 +591,18 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
-    // 3. Fast pass when no existing dirty JVM files remain
-    const { files: loggedFiles, workspacePaths: loggedWs } = readDirtyLog(dirtyLogFile);
-    const existingFiles = loggedFiles.filter((f) => {
+    const hasDirtyLog = existsSync(dirtyLogFile);
+    if (!hasDirtyLog && carriedFiles.length === 0) {
+      if (!continuationActive) rmSync(guardFile, { force: true });
+      return { decision: 'stop' };
+    }
+
+    // 3. Fast pass when no existing dirty or previously-errored JVM files remain
+    const { files: loggedFiles, workspacePaths: loggedWs } = hasDirtyLog
+      ? readDirtyLog(dirtyLogFile)
+      : { files: [], workspacePaths: [] };
+    const combinedFiles = [...new Set([...carriedFiles, ...loggedFiles])];
+    const existingFiles = combinedFiles.filter((f) => {
       try {
         return existsSync(f) && statSync(f).isFile();
       } catch {
@@ -536,6 +621,10 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
     );
     const deadlineMs = Date.now() + totalBudgetMs;
     const allErrors = [];
+    const unresolvedFiles = [];
+    const wsRoots = Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0
+      ? payload.workspacePaths
+      : (loggedWs.length > 0 ? loggedWs : guardState.workspacePaths);
     let router = null;
     try {
       const { IdeaBridgeRouter } = await import('./mcp-bridge.mjs');
@@ -544,9 +633,6 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
         dataDir,
         probeTimeoutMs: 260,
       });
-      const wsRoots = Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0
-        ? payload.workspacePaths
-        : loggedWs;
       if (wsRoots.length > 0) {
         router.setUpstreamRoots(wsRoots);
       }
@@ -568,9 +654,16 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
         1_000,
         Number.parseInt(String(env.AGY_IDEA_LINT_TIMEOUT_MS || '8000'), 10) || 8_000,
       );
-      for (const [, batchFiles] of filesByProject) {
+      const projectBatches = [...filesByProject.entries()];
+      for (let i = 0; i < projectBatches.length; i++) {
+        const [rootKey, batchFiles] = projectBatches[i];
         const remainingMs = deadlineMs - Date.now();
-        if (remainingMs < 800) break;
+        if (remainingMs < 800) {
+          for (let j = i; j < projectBatches.length; j++) {
+            unresolvedFiles.push(...projectBatches[j][1]);
+          }
+          break;
+        }
         const batchTimeout = Math.min(baseLintTimeout, Math.max(1_000, remainingMs - 400));
         const lintRes = await router.callCuratedTool(
           'idea_diagnostics',
@@ -582,8 +675,11 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
           { deadlineMs },
         );
         const batchErrors = extractLintErrorsFromToolResult(lintRes);
-        if (batchErrors && batchErrors.length > 0) {
+        if (batchErrors === null) {
+          unresolvedFiles.push(...batchFiles);
+        } else if (batchErrors.length > 0) {
           allErrors.push(...batchErrors);
+          unresolvedFiles.push(...resolveErroredBatchFiles(batchFiles, batchErrors, rootKey));
         }
       }
     } catch {
@@ -600,12 +696,14 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
       return { decision: 'stop' };
     }
 
-    // 5. Found compilation errors — clear current dirty batch, persist incremented counter, and bounce back.
+    // 5. Found compilation errors — persist incremented counter + still-failing files, clear dirty log, and bounce back.
     // Fail-open if guardFile cannot be persisted so we never bypass the anti-infinite-loop cap.
     rmSync(dirtyLogFile, { force: true });
     const guardSaved = atomicWriteJson(guardFile, {
       conversationId: convId,
       continuationCount: continuationCount + 1,
+      pendingFiles: [...new Set(unresolvedFiles)],
+      workspacePaths: wsRoots,
       updatedAt: Date.now(),
     });
     if (!guardSaved) {
