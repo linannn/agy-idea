@@ -250,7 +250,7 @@ export class IdeaBridgeRouter {
       const procCwd = process.cwd();
       const home = homedir();
       if (procCwd && procCwd !== dirname(procCwd) && !pathsEqual(procCwd, home)) {
-        const inferredFromCwd = inferProjectRootFromPath(procCwd);
+        const inferredFromCwd = inferProjectRootFromPath(procCwd, { excludeNonJvmIdeaOnly: true });
         if (inferredFromCwd) {
           const canonCwdRoot = canonicalizePath(inferredFromCwd);
           if (canonCwdRoot) {

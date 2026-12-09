@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1240,6 +1240,67 @@ test('10. hook-runner: tracks agy-fast apply_edits (eager/lazy/dryRun/bestEffort
       { env },
     );
     assert.equal(traversalRenameStop.decision, 'stop');
+
+    // K. Multi-root workspace [unopenedA, openedB] sharing relative src/Service.java:
+    // Router routes rename to openedB, and PostToolUse + Stop must inspect openedB rather than only unopenedA
+    const unopenedProj = join(tmp, 'unopened-java-a');
+    mkdirSync(join(unopenedProj, 'src'), { recursive: true });
+    writeFileSync(join(unopenedProj, 'pom.xml'), '<project/>');
+    writeFileSync(join(unopenedProj, 'src', 'Service.java'), 'public class Service { void oldFn() {} }');
+    writeFileSync(join(projDir, 'src', 'Service.java'), 'public class Service { void newFn() { broken(); } }');
+    mock.setLintProblems({
+      'src/Service.java': [{ severity: 'ERROR', description: 'Cannot resolve broken()', line: 1, column: 39 }],
+    });
+    const renameRouter = new IdeaBridgeRouter({ env });
+    renameRouter.setUpstreamRoots([unopenedProj, projDir]);
+    const routedRename = await renameRouter.callCuratedTool('idea_rename_symbol', {
+      pathInProject: 'src/Service.java',
+      symbolName: 'oldFn',
+      newName: 'newFn',
+    });
+    assert.ok(!routedRename.isError, 'Router should self-heal rename_refactoring to the only open project B');
+    assert.equal(mock.recordedCalls.at(-1).name, 'rename_refactoring');
+    assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(projDir));
+    await renameRouter.close();
+
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-10',
+        workspacePaths: [unopenedProj, projDir],
+        toolCall: {
+          name: 'idea_rename_symbol',
+          args: { pathInProject: 'src/Service.java', symbolName: 'oldFn', newName: 'newFn' },
+        },
+      },
+      { env },
+    );
+    const multiRootRenameStop = await runHookEvent(
+      'Stop',
+      {
+        conversationId: 'conv-fast-10',
+        workspacePaths: [unopenedProj, projDir],
+        terminationReason: 'NO_TOOL_CALL',
+        continuationActive: false,
+      },
+      { env },
+    );
+    assert.equal(multiRootRenameStop.decision, 'continue');
+    assert.match(multiRootRenameStop.reason, /src\/Service\.java:1:39/);
+
+    // Once openedB is fixed, follow-up Stop must pass even though unopenedA remains closed
+    mock.setLintProblems({});
+    const multiRootFixedStop = await runHookEvent(
+      'Stop',
+      {
+        conversationId: 'conv-fast-10',
+        workspacePaths: [unopenedProj, projDir],
+        terminationReason: 'NO_TOOL_CALL',
+        continuationActive: true,
+      },
+      { env },
+    );
+    assert.equal(multiRootFixedStop.decision, 'stop');
   } finally {
     await mock.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -1253,6 +1314,10 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
   const svcB = join(tmp, 'kwai-lever');
   const svcC = join(tmp, 'unopened-java-svc');
   const pyRepo = join(tmp, 'oversea-video-recreate');
+  const pyCharmRepo = join(tmp, 'pycharm-ml-service');
+  const webStormRepo = join(tmp, 'web-dashboard');
+  const plainIdeaJava = join(tmp, 'plain-idea-java');
+  const mixedJvmWeb = join(tmp, 'mixed-jvm-web');
 
   for (const dir of [svcA, svcB, svcC]) {
     mkdirSync(dir, { recursive: true });
@@ -1260,12 +1325,27 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
   }
   mkdirSync(pyRepo, { recursive: true });
   writeFileSync(join(pyRepo, 'app.py'), 'print("hi")\n');
+  mkdirSync(join(pyCharmRepo, '.idea'), { recursive: true });
+  writeFileSync(join(pyCharmRepo, 'pyproject.toml'), '[project]\nname = "ml"\n');
+  mkdirSync(join(webStormRepo, '.idea'), { recursive: true });
+  writeFileSync(join(webStormRepo, 'package.json'), '{"name":"web"}\n');
+  mkdirSync(join(plainIdeaJava, '.idea'), { recursive: true });
+  mkdirSync(join(mixedJvmWeb, '.idea'), { recursive: true });
+  writeFileSync(join(mixedJvmWeb, 'pom.xml'), '<project/>');
+  writeFileSync(join(mixedJvmWeb, 'package.json'), '{"name":"mixed"}\n');
 
-  // Seed legacy active-workspace.json with polluted non-JVM repo to verify it is ignored
+  // Verify implicit non-JVM .idea filtering preserves plain IDEA Java, JVM+web repos, and explicit lookups
+  assert.equal(inferProjectRootFromPath(pyCharmRepo, { excludeNonJvmIdeaOnly: true }), '');
+  assert.equal(inferProjectRootFromPath(webStormRepo, { excludeNonJvmIdeaOnly: true }), '');
+  assert.equal(inferProjectRootFromPath(pyCharmRepo), canonicalizePath(pyCharmRepo));
+  assert.equal(inferProjectRootFromPath(plainIdeaJava, { excludeNonJvmIdeaOnly: true }), canonicalizePath(plainIdeaJava));
+  assert.equal(inferProjectRootFromPath(mixedJvmWeb, { excludeNonJvmIdeaOnly: true }), canonicalizePath(mixedJvmWeb));
+
+  // Seed legacy active-workspace.json with polluted non-JVM repo (including PyCharm .idea/) to verify it is ignored
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(
     join(dataDir, 'active-workspace.json'),
-    JSON.stringify({ workspacePaths: [pyRepo], cwd: pyRepo, updatedAt: Date.now() }),
+    JSON.stringify({ workspacePaths: [pyRepo, pyCharmRepo], cwd: pyCharmRepo, updatedAt: Date.now() }),
   );
 
   const mock = await startMockIdeaServer({ openProjects: [svcA, svcB] });
@@ -1282,9 +1362,11 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
     assert.match(noHintRes.content[0].text, /kwai-lever/);
     await router0.close();
 
-    // B. Session 1 starts in JVM repo svcA; concurrent Session 2 edits Python repo pyRepo -> pyRepo must NOT pollute svcA
+    // B. Session 1 starts in JVM repo svcA; concurrent Python/PyCharm/WebStorm sessions must NOT pollute svcA
     await runHookEvent('SessionStart', { conversationId: 'conv-jvm-a', workspacePaths: [svcA], cwd: svcA }, { env });
     await runHookEvent('SessionStart', { conversationId: 'conv-py', workspacePaths: [pyRepo], cwd: pyRepo }, { env });
+    await runHookEvent('SessionStart', { conversationId: 'conv-pycharm', workspacePaths: [pyCharmRepo], cwd: pyCharmRepo }, { env });
+    await runHookEvent('SessionStart', { conversationId: 'conv-webstorm', workspacePaths: [webStormRepo], cwd: webStormRepo }, { env });
     await runHookEvent(
       'PostToolUse',
       {
@@ -1296,6 +1378,26 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
       { env },
     );
     assert.deepEqual(loadActiveWorkspaceHints(dataDir).allRoots, [canonicalizePath(svcA)]);
+
+    // Editing a real .java file inside a .idea + package.json repo DOES confirm it without leaking sibling PyCharm roots
+    const adHocJvmWeb = join(tmp, 'adhoc-jvm-web');
+    mkdirSync(join(adHocJvmWeb, '.idea'), { recursive: true });
+    mkdirSync(join(adHocJvmWeb, 'src'), { recursive: true });
+    writeFileSync(join(adHocJvmWeb, 'package.json'), '{"name":"adhoc"}\n');
+    const adHocJava = join(adHocJvmWeb, 'src', 'App.java');
+    writeFileSync(adHocJava, 'class App {}');
+    const adHocDataDir = join(tmp, 'adhoc-plugin-data');
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-adhoc',
+        workspacePaths: [adHocJvmWeb, pyCharmRepo],
+        cwd: adHocJvmWeb,
+        toolCall: { name: 'write_file', args: { Path: adHocJava } },
+      },
+      { env: { ...env, PLUGIN_DATA: adHocDataDir } },
+    );
+    assert.deepEqual(loadActiveWorkspaceHints(adHocDataDir).allRoots, [canonicalizePath(adHocJvmWeb)]);
 
     const router1 = new IdeaBridgeRouter({ env });
     const singleJvmRes = await router1.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
@@ -2115,6 +2217,38 @@ test('15. audit round-2 hardening: IPv6 [::1], symlink installer guard, Stop dea
     assert.match(installResult.out, /skipped copy/);
     assert.ok(existsSync(join(REPO_ROOT, 'src', 'mcp-bridge.mjs')), 'Repo src/ must remain intact');
     assert.ok(existsSync(join(REPO_ROOT, 'skills', 'idea-bridge', 'SKILL.md')), 'Repo skills/ must remain intact');
+
+    // 2b. Partial symlink (only src/ symlinked to repo): preserves src symlink, updates manifests and skills/
+    const partialHome = join(tmp, 'fake-home-partial');
+    const partialPluginDir = join(partialHome, '.gemini', 'config', 'plugins', 'agy-idea');
+    mkdirSync(partialPluginDir, { recursive: true });
+    writeFileSync(join(partialPluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-idea', version: '0.0.1' }));
+    writeFileSync(join(partialPluginDir, 'hooks.json'), '{}');
+    symlinkSync(join(REPO_ROOT, 'src'), join(partialPluginDir, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
+    const partialInstall = await new Promise((resolve) => {
+      const proc = spawn(process.execPath, [join(REPO_ROOT, 'scripts', 'install-plugin.mjs')], {
+        env: { ...process.env, HOME: partialHome, USERPROFILE: partialHome },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      proc.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+      proc.stderr.on('data', (d) => { err += d.toString('utf-8'); });
+      proc.on('close', (code) => resolve({ code, out, err }));
+    });
+    assert.equal(partialInstall.code, 0, `partial symlink install failed: ${partialInstall.err}`);
+    assert.doesNotMatch(partialInstall.out, /skipped copy/);
+    assert.match(partialInstall.out, /installed agy-idea/);
+    const expectedManifest = JSON.parse(readFileSync(join(REPO_ROOT, 'plugin.json'), 'utf-8'));
+    const installedManifest = JSON.parse(readFileSync(join(partialPluginDir, 'plugin.json'), 'utf-8'));
+    assert.equal(installedManifest.version, expectedManifest.version);
+    assert.equal(
+      readFileSync(join(partialPluginDir, 'hooks.json'), 'utf-8'),
+      readFileSync(join(REPO_ROOT, 'hooks.json'), 'utf-8'),
+    );
+    assert.ok(existsSync(join(partialPluginDir, 'skills', 'idea-bridge', 'SKILL.md')));
+    assert.ok(lstatSync(join(partialPluginDir, 'src')).isSymbolicLink(), 'Symlinked src/ should remain a symlink');
+    assert.ok(existsSync(join(REPO_ROOT, 'src', 'mcp-bridge.mjs')), 'Repo src/ must remain intact');
 
     // 3. P1-3 + P2-1 + P2-3: Stop deadlineMs clamps HTTP timeout; empty HTTP 200 rejected; close() aborts in-flight connect()
     let mode = 'hang-call';

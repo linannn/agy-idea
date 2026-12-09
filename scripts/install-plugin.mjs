@@ -19,33 +19,41 @@ function ensureExecutable(filePath) {
 
 function copyPluginBundle(destDir, { cleanSubdirs = false } = {}) {
   mkdirSync(join(destDir, 'assets'), { recursive: true });
-  if (cleanSubdirs) {
-    rmSync(join(destDir, 'src'), { recursive: true, force: true });
-    rmSync(join(destDir, 'skills'), { recursive: true, force: true });
-  }
 
   for (const file of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md', 'README.zh-CN.md', 'LICENSE']) {
     const src = join(ROOT, file);
-    if (existsSync(src)) {
-      cpSync(src, join(destDir, file), { force: true });
+    const dest = join(destDir, file);
+    if (existsSync(src) && !pathsEqual(src, dest)) {
+      cpSync(src, dest, { force: true });
     }
   }
 
-  cpSync(join(ROOT, 'assets', 'logo.svg'), join(destDir, 'assets', 'logo.svg'), { force: true });
-  cpSync(join(ROOT, 'src'), join(destDir, 'src'), { recursive: true, force: true });
-  cpSync(join(ROOT, 'skills'), join(destDir, 'skills'), { recursive: true, force: true });
+  const srcLogo = join(ROOT, 'assets', 'logo.svg');
+  const destLogo = join(destDir, 'assets', 'logo.svg');
+  if (!pathsEqual(srcLogo, destLogo)) {
+    cpSync(srcLogo, destLogo, { force: true });
+  }
 
-  ensureExecutable(join(destDir, 'src', 'mcp-bridge.mjs'));
-  ensureExecutable(join(destDir, 'src', 'hook-runner.mjs'));
+  for (const dir of ['src', 'skills']) {
+    const srcSub = join(ROOT, dir);
+    const destSub = join(destDir, dir);
+    if (pathsEqual(srcSub, destSub)) {
+      continue;
+    }
+    if (cleanSubdirs) {
+      rmSync(destSub, { recursive: true, force: true });
+    }
+    cpSync(srcSub, destSub, { recursive: true, force: true });
+    if (dir === 'src') {
+      ensureExecutable(join(destDir, 'src', 'mcp-bridge.mjs'));
+      ensureExecutable(join(destDir, 'src', 'hook-runner.mjs'));
+    }
+  }
 }
 
 function installPlugin() {
   // Resolve symlinks and compare real paths so symlinked plugin dirs NEVER rmSync the source repo itself
-  const sameTarget =
-    pathsEqual(ROOT, PLUGIN_DIR)
-    || pathsEqual(join(ROOT, 'src'), join(PLUGIN_DIR, 'src'))
-    || pathsEqual(join(ROOT, 'skills'), join(PLUGIN_DIR, 'skills'));
-  if (sameTarget) {
+  if (pathsEqual(ROOT, PLUGIN_DIR)) {
     console.log(`[install] ${PLUGIN_DIR} already resolves to source repo ${ROOT} (v${PKG_VERSION}); skipped copy`);
     process.exit(0);
   }

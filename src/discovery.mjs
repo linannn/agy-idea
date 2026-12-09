@@ -15,13 +15,31 @@ export const DEFAULT_CANDIDATE_PORTS = [
   64363,
 ];
 
-const PROJECT_MARKERS = [
-  '.idea',
+const JVM_BUILD_MARKERS = [
   'pom.xml',
   'build.gradle',
   'build.gradle.kts',
   'settings.gradle',
   'settings.gradle.kts',
+];
+
+const PROJECT_MARKERS = [
+  '.idea',
+  ...JVM_BUILD_MARKERS,
+];
+
+const NON_JVM_PROJECT_MARKERS = [
+  'pyproject.toml',
+  'setup.py',
+  'setup.cfg',
+  'requirements.txt',
+  'Pipfile',
+  'package.json',
+  'go.mod',
+  'Cargo.toml',
+  'CMakeLists.txt',
+  'composer.json',
+  'Gemfile',
 ];
 
 const IDE_PREFIX_PRIORITY = [
@@ -179,12 +197,22 @@ export function toProjectRelativePath(projectRoot, filePath) {
   return toPosixPath(normalizedInput);
 }
 
+function hasJvmBuildMarker(dir) {
+  return JVM_BUILD_MARKERS.some((m) => existsSync(join(dir, m)));
+}
+
+function hasNonJvmProjectMarker(dir) {
+  return NON_JVM_PROJECT_MARKERS.some((m) => existsSync(join(dir, m)));
+}
+
 /**
  * Walks upward from a file/directory path to locate the nearest JVM/IDEA project root.
  * Prefers `.idea` directory if present in ancestors; otherwise uses the outermost settings.gradle(.kts)
  * or nearest pom.xml / build.gradle(.kts). Stops before inspecting the user's home directory root.
+ * When `excludeNonJvmIdeaOnly` is true, directories with `.idea` + non-JVM markers (e.g. PyCharm `pyproject.toml`)
+ * and no JVM build files are ignored so implicit session hints do not pollute Java routing.
  */
-export function inferProjectRootFromPath(targetPath) {
+export function inferProjectRootFromPath(targetPath, { excludeNonJvmIdeaOnly = false } = {}) {
   if (!targetPath || isVirtualIdePath(targetPath)) return '';
   const canon = canonicalizePath(targetPath);
   if (!canon) return '';
@@ -200,6 +228,9 @@ export function inferProjectRootFromPath(targetPath) {
       break;
     }
     if (existsSync(join(cur, '.idea'))) {
+      if (excludeNonJvmIdeaOnly && !hasJvmBuildMarker(cur) && hasNonJvmProjectMarker(cur)) {
+        break;
+      }
       ideaDirMatch = cur;
       break;
     }
@@ -550,28 +581,31 @@ export function findDisabledMcpPlugins(env = process.env) {
 }
 
 function extractJvmRootsFromRecord(record) {
-  const rawPaths = [];
-  if (Array.isArray(record?.roots)) {
-    rawPaths.push(...record.roots);
-  }
-  if (Array.isArray(record?.workspacePaths)) {
-    rawPaths.push(...record.workspacePaths);
-  }
-  if (typeof record?.cwd === 'string' && record.cwd.trim()) {
-    rawPaths.push(record.cwd.trim());
-  }
   const roots = [];
   const seen = new Set();
-  for (const p of rawPaths) {
-    if (typeof p !== 'string' || !p.trim()) continue;
-    const inferred = inferProjectRootFromPath(p);
-    if (!inferred) continue;
-    const canon = canonicalizePath(inferred);
-    if (canon && !seen.has(canon)) {
-      seen.add(canon);
-      roots.push(canon);
+  const addRoots = (paths, { excludeNonJvmIdeaOnly }) => {
+    for (const p of paths) {
+      if (typeof p !== 'string' || !p.trim()) continue;
+      const inferred = inferProjectRootFromPath(p, { excludeNonJvmIdeaOnly });
+      if (!inferred) continue;
+      const canon = canonicalizePath(inferred);
+      if (canon && !seen.has(canon)) {
+        seen.add(canon);
+        roots.push(canon);
+      }
     }
+  };
+  if (Array.isArray(record?.roots)) {
+    addRoots(record.roots, { excludeNonJvmIdeaOnly: record?.confirmedJvm !== true });
   }
+  const fallbackPaths = [];
+  if (Array.isArray(record?.workspacePaths)) {
+    fallbackPaths.push(...record.workspacePaths);
+  }
+  if (typeof record?.cwd === 'string' && record.cwd.trim()) {
+    fallbackPaths.push(record.cwd.trim());
+  }
+  addRoots(fallbackPaths, { excludeNonJvmIdeaOnly: true });
   return roots;
 }
 

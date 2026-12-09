@@ -130,14 +130,20 @@ function resolveExplicitBaseDir(rawBase, payload) {
   return resolve(fallback, expanded);
 }
 
-function resolveEditedAbsolutePath(rawPath, payload, { explicitBase = '', preferWorkspace = false } = {}) {
+function resolveEditedAbsolutePaths(
+  rawPath,
+  payload,
+  { explicitBase = '', preferWorkspace = false, allExisting = false } = {},
+) {
   const expanded = expandHomePath(rawPath);
-  if (!expanded || expanded.includes('\0')) return '';
+  if (!expanded || expanded.includes('\0')) return [];
   if (expanded.startsWith('file://') || isAbsolute(expanded)) {
-    return canonicalizePath(expanded);
+    const canon = canonicalizePath(expanded);
+    return canon ? [canon] : [];
   }
   if (explicitBase) {
-    return canonicalizePath(resolve(explicitBase, expanded));
+    const canon = canonicalizePath(resolve(explicitBase, expanded));
+    return canon ? [canon] : [];
   }
   const wsList = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd.trim() : '';
@@ -148,14 +154,27 @@ function resolveEditedAbsolutePath(rawPath, payload, { explicitBase = '', prefer
   const inferredBases = primaryBases.map((b) => inferProjectRootFromPath(b)).filter(Boolean);
   const baseCandidates = [...new Set([...primaryBases, ...inferredBases])];
 
+  const matches = [];
+  const seen = new Set();
   for (const base of baseCandidates) {
     const candidate = resolve(base, expanded);
     if (existsSync(candidate)) {
-      return canonicalizePath(candidate);
+      const canon = canonicalizePath(candidate);
+      if (canon && !seen.has(canon)) {
+        seen.add(canon);
+        matches.push(canon);
+        if (!allExisting) return matches;
+      }
     }
   }
+  if (matches.length > 0) return matches;
   const fallbackBase = baseCandidates[0] || process.cwd();
-  return canonicalizePath(resolve(fallbackBase, expanded));
+  const fallback = canonicalizePath(resolve(fallbackBase, expanded));
+  return fallback ? [fallback] : [];
+}
+
+function resolveEditedAbsolutePath(rawPath, payload, options = {}) {
+  return resolveEditedAbsolutePaths(rawPath, payload, options)[0] || '';
 }
 
 function resolveHookEditAction(rawToolName, rawArgs) {
@@ -204,28 +223,35 @@ function extractPostToolJvmPaths(action, payload) {
       return [];
     }
     const explicitBase = resolveExplicitBaseDir(action.args?.projectPath, payload);
-    const resolved = resolveEditedAbsolutePath(rawPath, payload, { explicitBase, preferWorkspace: true });
-    if (!resolved) return [];
-    const out = [resolved];
+    const resolvedPaths = resolveEditedAbsolutePaths(rawPath, payload, {
+      explicitBase,
+      preferWorkspace: true,
+      allExisting: true,
+    });
+    if (resolvedPaths.length === 0) return [];
+    const out = [...resolvedPaths];
     const symbolName = String(action.args?.symbolName || '').trim();
     const newName = String(action.args?.newName || '').trim();
-    const ext = extname(resolved);
+    const ext = extname(resolvedPaths[0]);
     if (
       symbolName
       && newName
       && newName !== symbolName
       && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(newName)
-      && basename(resolved, ext) === symbolName
+      && basename(resolvedPaths[0], ext) === symbolName
     ) {
       const expanded = expandHomePath(rawPath);
-      const renamedPath = !explicitBase && !expanded.startsWith('file://') && !isAbsolute(expanded)
-        ? resolveEditedAbsolutePath(join(dirname(expanded), `${newName}${ext}`), payload, {
+      const renamedPaths = !explicitBase && !expanded.startsWith('file://') && !isAbsolute(expanded)
+        ? resolveEditedAbsolutePaths(join(dirname(expanded), `${newName}${ext}`), payload, {
             explicitBase,
             preferWorkspace: true,
+            allExisting: true,
           })
-        : canonicalizePath(join(dirname(resolved), `${newName}${ext}`));
-      if (renamedPath && !out.includes(renamedPath)) {
-        out.push(renamedPath);
+        : resolvedPaths.map((p) => canonicalizePath(join(dirname(p), `${newName}${ext}`)));
+      for (const renamedPath of renamedPaths) {
+        if (renamedPath && !out.includes(renamedPath)) {
+          out.push(renamedPath);
+        }
       }
     }
     return out;
@@ -260,24 +286,36 @@ function recordActiveWorkspace(dataDir, safeKey, payload, extraPaths = []) {
     ? payload.workspacePaths.filter((p) => typeof p === 'string' && p.trim())
     : [];
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd.trim() : '';
-  const rawCandidates = [
+  const implicitCandidates = [
     ...workspacePaths,
     ...(cwd ? [cwd] : []),
-    ...(Array.isArray(extraPaths) ? extraPaths : []),
   ];
-  if (rawCandidates.length === 0) return;
+  const explicitJvmPaths = Array.isArray(extraPaths)
+    ? extraPaths.filter((p) => typeof p === 'string' && p.trim())
+    : [];
+  if (implicitCandidates.length === 0 && explicitJvmPaths.length === 0) return;
 
   // Only record JVM/IDEA workspaces so concurrent Python/JS/docs sessions never pollute fallback hints
   const jvmRoots = [];
   const seen = new Set();
-  for (const raw of rawCandidates) {
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const inferred = inferProjectRootFromPath(raw);
-    if (!inferred) continue;
+  const addRoot = (raw, { excludeNonJvmIdeaOnly }) => {
+    const inferred = inferProjectRootFromPath(raw, { excludeNonJvmIdeaOnly });
+    if (!inferred) return;
     const canon = canonicalizePath(inferred);
     if (canon && !seen.has(canon)) {
       seen.add(canon);
       jvmRoots.push(canon);
+    }
+  };
+  for (const raw of implicitCandidates) {
+    addRoot(raw, { excludeNonJvmIdeaOnly: true });
+  }
+  let confirmedJvm = false;
+  for (const raw of explicitJvmPaths) {
+    const before = jvmRoots.length;
+    addRoot(raw, { excludeNonJvmIdeaOnly: false });
+    if (jvmRoots.length > before) {
+      confirmedJvm = true;
     }
   }
   if (jvmRoots.length === 0) return;
@@ -290,7 +328,7 @@ function recordActiveWorkspace(dataDir, safeKey, payload, extraPaths = []) {
       const prev = JSON.parse(readFileSync(hintFile, 'utf-8'));
       const sameRoots = JSON.stringify(prev?.roots || []) === JSON.stringify(jvmRoots);
       const prevTs = Number(prev?.updatedAt || 0);
-      if (sameRoots && prevTs > 0 && now - prevTs < WORKSPACE_HINT_REFRESH_MS) {
+      if (sameRoots && Boolean(prev?.confirmedJvm) === confirmedJvm && prevTs > 0 && now - prevTs < WORKSPACE_HINT_REFRESH_MS) {
         return;
       }
     }
@@ -300,6 +338,7 @@ function recordActiveWorkspace(dataDir, safeKey, payload, extraPaths = []) {
   atomicWriteJson(hintFile, {
     conversationId: String(payload?.conversationId || 'default'),
     roots: jvmRoots,
+    ...(confirmedJvm ? { confirmedJvm: true } : {}),
     workspacePaths,
     cwd,
     updatedAt: now,
