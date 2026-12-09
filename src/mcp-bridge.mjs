@@ -324,6 +324,12 @@ export class IdeaBridgeRouter {
     }
     const freshOpen = this._getFreshOpenProjects();
 
+    if (layer.kind === 'explicit') {
+      // Only reuse a cached exact match (preserving raw symlink spelling); never rewrite
+      // an explicit projectPath to a cached parent/child before IDEA confirms it is not open.
+      return resolveRawOpenProjectPath(freshOpen, layer.matchCandidates[0]);
+    }
+
     if (freshOpen.length > 0 && layer.matchCandidates.length > 0) {
       const matchedOpen = this._matchLayerAgainstOpenProjects(layer, freshOpen);
       if (matchedOpen.length === 1) {
@@ -334,9 +340,6 @@ export class IdeaBridgeRouter {
       }
     }
 
-    if (layer.kind === 'explicit') {
-      return layer.matchCandidates[0];
-    }
     if (layer.kind === 'argHints') {
       const roots = layer.inferredRoots.length > 0 ? layer.inferredRoots : layer.matchCandidates;
       return roots.length === 1 ? roots[0] : this._getProbeSentinelPath();

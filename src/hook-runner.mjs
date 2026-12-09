@@ -392,6 +392,66 @@ function loadGuardState(guardFile) {
   return { continuationCount: 0, pendingFiles: [], workspacePaths: [] };
 }
 
+function buildBatchFileCandidates(batchFiles, projectRoot) {
+  return batchFiles.map((absPath) => ({
+    absPath,
+    posixAbs: toPosixPath(absPath),
+    relPath: toProjectRelativePath(projectRoot, absPath),
+  }));
+}
+
+function matchErrorPathToBatchFiles(rawPath, candidates, projectRoot) {
+  const matched = [];
+  if (!rawPath) return matched;
+  if (rawPath.startsWith('file://') || isAbsolute(rawPath)) {
+    for (const c of candidates) {
+      if (pathsEqual(c.absPath, rawPath)) {
+        matched.push(c.absPath);
+      }
+    }
+    return matched;
+  }
+  const normErr = toPosixPath(rawPath).replace(/^\.\//, '');
+  const resolvedFromRoot = projectRoot ? resolve(projectRoot, rawPath) : '';
+  const errCmp = process.platform === 'win32' ? normErr.toLowerCase() : normErr;
+  for (const c of candidates) {
+    const relCmp = process.platform === 'win32' ? c.relPath.toLowerCase() : c.relPath;
+    if ((resolvedFromRoot && pathsEqual(c.absPath, resolvedFromRoot)) || relCmp === errCmp) {
+      matched.push(c.absPath);
+    }
+  }
+  if (matched.length === 0) {
+    for (const c of candidates) {
+      const absCmp = process.platform === 'win32' ? c.posixAbs.toLowerCase() : c.posixAbs;
+      if (absCmp.endsWith(`/${errCmp}`)) {
+        matched.push(c.absPath);
+      }
+    }
+  }
+  return matched;
+}
+
+function qualifyBatchErrorsForDisplay(errors, batchFiles, projectRoot) {
+  const candidates = buildBatchFileCandidates(batchFiles, projectRoot);
+  return errors.map((err) => {
+    const rawPath = String(err?.filePath || '').trim();
+    if (rawPath && (rawPath.startsWith('file://') || isAbsolute(rawPath))) {
+      return err;
+    }
+    const hits = matchErrorPathToBatchFiles(rawPath, candidates, projectRoot);
+    if (hits.length === 1) {
+      return { ...err, filePath: hits[0] };
+    }
+    if (rawPath && projectRoot) {
+      return { ...err, filePath: resolve(projectRoot, rawPath) };
+    }
+    if (!rawPath && projectRoot) {
+      return { ...err, filePath: projectRoot };
+    }
+    return err;
+  });
+}
+
 function resolveErroredBatchFiles(batchFiles, batchErrors, projectRoot) {
   if (!Array.isArray(batchFiles) || batchFiles.length === 0 || !Array.isArray(batchErrors) || batchErrors.length === 0) {
     return [];
@@ -405,50 +465,17 @@ function resolveErroredBatchFiles(batchFiles, batchErrors, projectRoot) {
     }
   };
 
-  const candidates = batchFiles.map((absPath) => ({
-    absPath,
-    posixAbs: toPosixPath(absPath),
-    relPath: toProjectRelativePath(projectRoot, absPath),
-  }));
+  const candidates = buildBatchFileCandidates(batchFiles, projectRoot);
 
   let hasUnmatchedError = false;
   for (const err of batchErrors) {
     const rawPath = String(err?.filePath || '').trim();
-    if (!rawPath) {
+    const hits = matchErrorPathToBatchFiles(rawPath, candidates, projectRoot);
+    if (hits.length === 0) {
       hasUnmatchedError = true;
-      continue;
+    } else {
+      for (const hit of hits) addMatch(hit);
     }
-    let hit = false;
-    if (rawPath.startsWith('file://') || isAbsolute(rawPath)) {
-      for (const c of candidates) {
-        if (pathsEqual(c.absPath, rawPath)) {
-          addMatch(c.absPath);
-          hit = true;
-        }
-      }
-      if (!hit) hasUnmatchedError = true;
-      continue;
-    }
-    const normErr = toPosixPath(rawPath).replace(/^\.\//, '');
-    const resolvedFromRoot = projectRoot ? resolve(projectRoot, rawPath) : '';
-    const errCmp = process.platform === 'win32' ? normErr.toLowerCase() : normErr;
-    for (const c of candidates) {
-      const relCmp = process.platform === 'win32' ? c.relPath.toLowerCase() : c.relPath;
-      if ((resolvedFromRoot && pathsEqual(c.absPath, resolvedFromRoot)) || relCmp === errCmp) {
-        addMatch(c.absPath);
-        hit = true;
-      }
-    }
-    if (!hit) {
-      for (const c of candidates) {
-        const absCmp = process.platform === 'win32' ? c.posixAbs.toLowerCase() : c.posixAbs;
-        if (absCmp.endsWith(`/${errCmp}`)) {
-          addMatch(c.absPath);
-          hit = true;
-        }
-      }
-    }
-    if (!hit) hasUnmatchedError = true;
   }
 
   return hasUnmatchedError || matched.length === 0 ? [...batchFiles] : matched;
@@ -743,7 +770,10 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
           unresolvedFiles.push(...batchFiles);
         } else {
           if (parsedBatch.errors.length > 0) {
-            allErrors.push(...parsedBatch.errors);
+            const reportedErrors = projectBatches.length > 1
+              ? qualifyBatchErrorsForDisplay(parsedBatch.errors, batchFiles, rootKey)
+              : parsedBatch.errors;
+            allErrors.push(...reportedErrors);
           }
           const unresolvedEntries = [...parsedBatch.errors, ...parsedBatch.incompleteItems];
           if (unresolvedEntries.length > 0) {

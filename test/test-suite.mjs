@@ -3342,3 +3342,227 @@ test('18. review fixes: Stop retains timedOut/notAnalyzed files on continuation,
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('19. review fixes: explicit projectPath ignores stale parent/child cache matches, and multi-project Stop qualifies error paths', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-review19-'));
+  try {
+    // 1. IDEA-01: explicit projectPath must not be silently rewritten to a cached parent/child project
+    const projA = join(tmp, 'parent-a');
+    const childA = join(projA, 'child-module');
+    const unopenedSubA = join(projA, 'sub-unopened');
+    const projB = join(tmp, 'sibling-b');
+    mkdirSync(childA, { recursive: true });
+    mkdirSync(unopenedSubA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+    writeFileSync(join(projA, 'pom.xml'), '<project/>');
+    writeFileSync(join(childA, 'pom.xml'), '<project/>');
+    writeFileSync(join(projB, 'pom.xml'), '<project/>');
+
+    const mock1 = await startMockIdeaServer({ openProjects: [projA, projB] });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mock1.url, PLUGIN_DATA: join(tmp, 'data-explicit-child') },
+        openProjectsCacheTtlMs: 30_000,
+      });
+
+      // Warm knownOpenProjects cache to [projA, projB]; unopened submodule still self-heals to projA
+      const subRes = await router.callCuratedTool('idea_search_symbol', { q: 'SubSym', projectPath: unopenedSubA });
+      assert.ok(!subRes.isError, 'Unopened submodule path should still self-heal to parent projA');
+      assert.equal(mock1.recordedCalls.at(-1).args.projectPath, canonicalizePath(projA));
+      assert.equal(router.knownOpenProjects.length, 2);
+
+      // User opens childA as an independent project in IDEA within the 30s cache TTL
+      mock1.setOpenProjects([projA, projB, childA]);
+      const childRes = await router.callCuratedTool('idea_search_symbol', { q: 'ChildOnly', projectPath: childA });
+      assert.ok(!childRes.isError);
+      assert.equal(
+        mock1.recordedCalls.at(-1).args.projectPath,
+        canonicalizePath(childA),
+        'Explicit newly opened child projectPath must be routed to childA, not stale cached parent projA',
+      );
+      await router.close();
+    } finally {
+      await mock1.close();
+    }
+
+    // Reverse case: cached [childA, projB], then user opens parent projA -> explicit projectPath: projA hits projA
+    const mock2 = await startMockIdeaServer({ openProjects: [childA, projB] });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mock2.url, PLUGIN_DATA: join(tmp, 'data-explicit-parent') },
+        openProjectsCacheTtlMs: 30_000,
+      });
+
+      // While projA is not open, explicit projA self-heals to its single nested open project childA and caches [childA, projB]
+      const nestedRes = await router.callCuratedTool('idea_search_symbol', { q: 'NestedSym', projectPath: projA });
+      assert.ok(!nestedRes.isError);
+      assert.equal(mock2.recordedCalls.at(-1).args.projectPath, canonicalizePath(childA));
+
+      // Now IDEA opens projA itself -> explicit projA must reach projA directly
+      mock2.setOpenProjects([childA, projB, projA]);
+      const parentRes = await router.callCuratedTool('idea_search_symbol', { q: 'ParentOnly', projectPath: projA });
+      assert.ok(!parentRes.isError);
+      assert.equal(
+        mock2.recordedCalls.at(-1).args.projectPath,
+        canonicalizePath(projA),
+        'Explicit newly opened parent projectPath must be routed to projA, not stale cached childA',
+      );
+      await router.close();
+    } finally {
+      await mock2.close();
+    }
+
+    // Symlink exact-match cache optimization must remain 1-RTT after warm-up
+    const linkProjA = join(tmp, 'link-parent-a');
+    symlinkSync(projA, linkProjA, process.platform === 'win32' ? 'junction' : 'dir');
+    const mockSym = await startMockIdeaServer({
+      openProjects: [linkProjA, projB],
+      preserveRawOpenProjects: true,
+    });
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: mockSym.url, PLUGIN_DATA: join(tmp, 'data-explicit-sym') },
+        openProjectsCacheTtlMs: 30_000,
+      });
+      const firstSym = await router.callCuratedTool('idea_search_symbol', { q: 'Sym1', projectPath: projA });
+      assert.ok(!firstSym.isError);
+      assert.equal(mockSym.recordedCalls.at(-1).args.projectPath, linkProjA);
+      const callsBefore = mockSym.recordedCalls.length;
+
+      const secondSym = await router.callCuratedTool('idea_search_symbol', { q: 'Sym2', projectPath: projA });
+      assert.ok(!secondSym.isError);
+      assert.equal(mockSym.recordedCalls.length, callsBefore + 1, 'Cached exact symlink match should complete in 1 RTT');
+      assert.equal(mockSym.recordedCalls.at(-1).args.projectPath, linkProjA);
+      await router.close();
+    } finally {
+      await mockSym.close();
+    }
+
+    // 2. IDEA-04: multi-project Stop qualifies relative IDEA error paths with their tracked project file path
+    const svcA = join(tmp, 'stop-svc-a');
+    const svcB = join(tmp, 'stop-svc-b');
+    mkdirSync(join(svcA, 'src'), { recursive: true });
+    mkdirSync(join(svcB, 'src'), { recursive: true });
+    writeFileSync(join(svcA, 'pom.xml'), '<project/>');
+    writeFileSync(join(svcB, 'pom.xml'), '<project/>');
+    const fileA = join(svcA, 'src', 'Service.kt');
+    const fileB = join(svcB, 'src', 'Service.kt');
+    writeFileSync(fileA, 'class ServiceA\n');
+    writeFileSync(fileB, 'class ServiceB { fun x() = boom() }\n');
+
+    const canonSvcB = canonicalizePath(svcB);
+    const canonFileA = canonicalizePath(fileA);
+    const canonFileB = canonicalizePath(fileB);
+    const mockStop = await startMockIdeaServer({
+      openProjects: [svcA, svcB],
+      lintHandler: (files, resolvedProject) => files.map((f) => ({
+        filePath: f,
+        notAnalyzedReason: null,
+        timedOut: false,
+        problems: resolvedProject === canonSvcB
+          ? [{ severity: 'ERROR', line: 3, column: 9, description: 'Unresolved reference: boom' }]
+          : [],
+      })),
+    });
+    const stopEnv = { AGY_IDEA_MCP_URL: mockStop.url, PLUGIN_DATA: join(tmp, 'data-multi-stop') };
+    try {
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-multi-stop', workspacePaths: [svcA, svcB], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: stopEnv },
+      );
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-multi-stop', workspacePaths: [svcA, svcB], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: stopEnv },
+      );
+
+      const multiStop = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-multi-stop', workspacePaths: [svcA, svcB], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: stopEnv },
+      );
+      assert.equal(multiStop.decision, 'continue');
+      assert.ok(
+        multiStop.reason.includes(`${canonFileB}:3:9: Unresolved reference: boom`),
+        `Multi-project Stop reason must include qualified path for svcB (got: ${multiStop.reason})`,
+      );
+      assert.ok(
+        !multiStop.reason.includes(canonFileA),
+        'Multi-project Stop reason must not misattribute svcB error to svcA',
+      );
+
+      // Single-project Stop keeps compact project-relative path format
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-single-stop', workspacePaths: [svcB], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: stopEnv },
+      );
+      const singleStop = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-single-stop', workspacePaths: [svcB], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: stopEnv },
+      );
+      assert.equal(singleStop.decision, 'continue');
+      assert.ok(
+        singleStop.reason.includes('- src/Service.kt:3:9: Unresolved reference: boom'),
+        `Single-project Stop reason should keep compact relative path (got: ${singleStop.reason})`,
+      );
+    } finally {
+      await mockStop.close();
+    }
+
+    // Monorepo edge case: two submodules inferred as distinct rootKeys while IDEA opens parent monorepo
+    const mono = join(tmp, 'mono');
+    const modA = join(mono, 'mod-a');
+    const modB = join(mono, 'mod-b');
+    mkdirSync(join(modA, 'src'), { recursive: true });
+    mkdirSync(join(modB, 'src'), { recursive: true });
+    writeFileSync(join(modA, 'pom.xml'), '<project/>');
+    writeFileSync(join(modB, 'pom.xml'), '<project/>');
+    const modAFile = join(modA, 'src', 'App.kt');
+    const modBFile = join(modB, 'src', 'App.kt');
+    writeFileSync(modAFile, 'class AppA\n');
+    writeFileSync(modBFile, 'class AppB\n');
+    const canonModBFile = canonicalizePath(modBFile);
+
+    const mockMono = await startMockIdeaServer({
+      openProjects: [mono],
+      lintHandler: (files) => files.map((f) => ({
+        filePath: f,
+        notAnalyzedReason: null,
+        timedOut: false,
+        problems: f.includes('mod-b')
+          ? [{ severity: 'ERROR', line: 4, column: 5, description: 'Broken in mod-b' }]
+          : [],
+      })),
+    });
+    const monoEnv = { AGY_IDEA_MCP_URL: mockMono.url, PLUGIN_DATA: join(tmp, 'data-mono-stop') };
+    try {
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-mono-stop', workspacePaths: [mono], toolCall: { name: 'edit_file', args: { Path: modAFile } } },
+        { env: monoEnv },
+      );
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-mono-stop', workspacePaths: [mono], toolCall: { name: 'edit_file', args: { Path: modBFile } } },
+        { env: monoEnv },
+      );
+      const monoStop = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-mono-stop', workspacePaths: [mono], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: monoEnv },
+      );
+      assert.equal(monoStop.decision, 'continue');
+      assert.ok(
+        monoStop.reason.includes(`${canonModBFile}:4:5: Broken in mod-b`),
+        `Monorepo multi-module Stop must resolve exact file path without duplicating subdir (got: ${monoStop.reason})`,
+      );
+    } finally {
+      await mockMono.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
