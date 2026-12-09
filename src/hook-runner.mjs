@@ -214,10 +214,19 @@ function extractPostToolJvmPaths(action, payload) {
       symbolName
       && newName
       && newName !== symbolName
-      && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)
+      && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(newName)
       && basename(resolved, ext) === symbolName
     ) {
-      out.push(join(dirname(resolved), `${newName}${ext}`));
+      const expanded = expandHomePath(rawPath);
+      const renamedPath = !explicitBase && !expanded.startsWith('file://') && !isAbsolute(expanded)
+        ? resolveEditedAbsolutePath(join(dirname(expanded), `${newName}${ext}`), payload, {
+            explicitBase,
+            preferWorkspace: true,
+          })
+        : canonicalizePath(join(dirname(resolved), `${newName}${ext}`));
+      if (renamedPath && !out.includes(renamedPath)) {
+        out.push(renamedPath);
+      }
     }
     return out;
   }

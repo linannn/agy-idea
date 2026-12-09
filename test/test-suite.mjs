@@ -1163,6 +1163,83 @@ test('10. hook-runner: tracks agy-fast apply_edits (eager/lazy/dryRun/bestEffort
     );
     assert.equal(classRenameStop.decision, 'continue');
     assert.match(classRenameStop.reason, /src\/Bar\.java:1:20/);
+
+    // H. Class rename from subdirectory workspace with project-relative pathInProject resolves new file against parent project root
+    const newJava = join(projDir, 'src', 'New.java');
+    writeFileSync(newJava, 'public class New { broken(); }');
+    mock.setLintProblems({
+      'src/New.java': [{ severity: 'ERROR', description: 'Cannot resolve broken()', line: 1, column: 20 }],
+    });
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-7',
+        workspacePaths: [join(projDir, 'src')],
+        toolCall: {
+          name: 'idea_rename_symbol',
+          args: { pathInProject: 'src/Old.java', symbolName: 'Old', newName: 'New' },
+        },
+      },
+      { env },
+    );
+    const subWsClassRenameStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-7', workspacePaths: [join(projDir, 'src')], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(subWsClassRenameStop.decision, 'continue');
+    assert.match(subWsClassRenameStop.reason, /src\/New\.java:1:20/);
+
+    // I. Class rename to Unicode identifier (e.g. Old.java -> 订单.java) is tracked on Stop
+    const unicodeJava = join(projDir, 'src', '订单.java');
+    writeFileSync(unicodeJava, 'public class 订单 { bad(); }');
+    mock.setLintProblems({
+      'src/订单.java': [{ severity: 'ERROR', description: 'Cannot resolve bad()', line: 1, column: 19 }],
+    });
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-8',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'idea_rename_symbol',
+          args: { pathInProject: 'src/Old.java', symbolName: 'Old', newName: '订单' },
+        },
+      },
+      { env },
+    );
+    const unicodeClassRenameStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-8', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(unicodeClassRenameStop.decision, 'continue');
+    assert.match(unicodeClassRenameStop.reason, /src\/订单\.java:1:19/);
+
+    // J. Path-traversal newName in idea_rename_symbol must still be rejected
+    const escapeJava = join(projDir, 'Escape.java');
+    writeFileSync(escapeJava, 'public class Escape { err(); }');
+    mock.setLintProblems({
+      'Escape.java': [{ severity: 'ERROR', description: 'Cannot resolve err()', line: 1, column: 23 }],
+    });
+    await runHookEvent(
+      'PostToolUse',
+      {
+        conversationId: 'conv-fast-9',
+        workspacePaths: [projDir],
+        toolCall: {
+          name: 'idea_rename_symbol',
+          args: { pathInProject: 'src/Old.java', symbolName: 'Old', newName: '../Escape' },
+        },
+      },
+      { env },
+    );
+    const traversalRenameStop = await runHookEvent(
+      'Stop',
+      { conversationId: 'conv-fast-9', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      { env },
+    );
+    assert.equal(traversalRenameStop.decision, 'stop');
   } finally {
     await mock.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -1226,13 +1303,31 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
     assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
     await router1.close();
 
-    // C. Unopened JVM repo svcC starts concurrently -> only svcA matches openProjects [svcA, svcB], so self-healing picks svcA unambiguously
+    // C. Unopened JVM repo svcC starts in another session -> cross-session fallback must NOT silently route to svcA
     await runHookEvent('SessionStart', { conversationId: 'conv-jvm-c', workspacePaths: [svcC], cwd: svcC }, { env });
     assert.equal(matchOpenProjectRoots([svcA, svcB], [svcA, svcC]).length, 1);
     const router2 = new IdeaBridgeRouter({ env });
-    const healUniqueRes = await router2.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
-    assert.ok(!healUniqueRes.isError, 'Unopened concurrent JVM repo should still allow unique match to svcA');
-    assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+    const callsBeforeCrossSession = mock.recordedCalls.length;
+    const crossSessionRes = await router2.callCuratedTool('idea_search_symbol', { q: 'EntryConfig' });
+    assert.equal(crossSessionRes.isError, true, 'Cross-session fallback with multiple JVM roots must refuse guessing svcA');
+    assert.match(crossSessionRes.content[0].text, /Could not auto-determine target IntelliJ IDEA project/);
+    assert.match(crossSessionRes.content[0].text, /multiple active sessions span different workspaces/);
+    assert.ok(crossSessionRes.content[0].text.includes(mock.url), 'Error should include connected endpoint URL');
+    assert.match(crossSessionRes.content[0].text, /AGY_IDEA_MCP_URL/);
+
+    // Subsequent call after caching openProjects must STILL refuse cross-session guessing (including write tools with relative paths)
+    const crossSessionRename = await router2.callCuratedTool('idea_rename_symbol', {
+      pathInProject: 'src/Order.kt',
+      symbolName: 'Order',
+      newName: 'OrderV2',
+    });
+    assert.equal(crossSessionRename.isError, true, 'Relative rename must never silently execute against another session workspace');
+    assert.match(crossSessionRename.content[0].text, /multiple active sessions span different workspaces/);
+    const crossSessionCalls = mock.recordedCalls.slice(callsBeforeCrossSession);
+    assert.ok(
+      crossSessionCalls.every((c) => c.args.projectPath !== canonicalizePath(svcA)),
+      'Cross-session ambiguity must never execute a tool against svcA',
+    );
     await router2.close();
 
     // D. Second OPEN JVM repo svcB also becomes active -> both svcA and svcB match openProjects -> MUST NOT guess silently!
@@ -1250,12 +1345,14 @@ test('11. multi-session workspace isolation: ignores non-JVM repos, detects conc
     assert.ok(!explicitRes.isError);
     assert.equal(mock.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcB));
 
-    // Explicit unopened projectPath reports exact resolved candidate from projectPath
+    // Explicit unopened projectPath reports exact resolved candidate, connected endpoint, and AGY_IDEA_MCP_URL hint
     const unopenedExplicit = await router3.callCuratedTool('idea_search_symbol', { q: 'EntryConfig', projectPath: svcC });
     assert.equal(unopenedExplicit.isError, true);
     assert.match(unopenedExplicit.content[0].text, /Target workspace is not open in IntelliJ IDEA/);
     assert.match(unopenedExplicit.content[0].text, /from projectPath/);
     assert.match(unopenedExplicit.content[0].text, /unopened-java-svc/);
+    assert.ok(unopenedExplicit.content[0].text.includes(mock.url), 'Unopened project error should include connected endpoint URL');
+    assert.match(unopenedExplicit.content[0].text, /AGY_IDEA_MCP_URL/);
     await router3.close();
   } finally {
     await mock.close();
@@ -1507,13 +1604,35 @@ test('13. review regressions: relative paths, 1-open-project safety, concurrent 
       assert.equal(twoUnopened.isError, true, 'Two unopened active sessions must probe and refuse querying svcB');
       assert.match(twoUnopened.content[0].text, /Could not auto-determine target IntelliJ IDEA project/);
 
-      // If IDEA opens svcA (unique match among [svcA, svcC]), sentinel probe self-heals to svcA cleanly
+      // Even if IDEA opens svcA, two separate sessions [svcA, svcC] must still require explicit projectPath
       mock2.setOpenProjects([svcA]);
-      const routerHeal = new IdeaBridgeRouter({ env: env2 });
+      const routerCross = new IdeaBridgeRouter({ env: env2 });
+      const crossBlocked = await routerCross.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.equal(crossBlocked.isError, true, 'Two separate sessions must not silently route relative requests to svcA');
+      assert.match(crossBlocked.content[0].text, /multiple active sessions span different workspaces/);
+      await routerCross.close();
+
+      // Single multi-root session [svcA, svcC] still self-heals cleanly to the uniquely open svcA
+      const dataMultiRoot = join(tmp, 'data-single-session-multiroot');
+      const envMultiRoot = { AGY_IDEA_MCP_URL: mock2.url, PLUGIN_DATA: dataMultiRoot };
+      await runHookEvent('SessionStart', { conversationId: 'conv-multiroot', workspacePaths: [svcA, svcC], cwd: svcA }, { env: envMultiRoot });
+      const routerHeal = new IdeaBridgeRouter({ env: envMultiRoot });
       const healedSingle = await routerHeal.callCuratedTool('idea_search_symbol', { q: 'Foo' });
-      assert.ok(!healedSingle.isError);
+      assert.ok(!healedSingle.isError, 'Single multi-root session should uniquely self-heal to open svcA');
       assert.equal(mock2.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
       await routerHeal.close();
+
+      // Two separate sessions pointing at the SAME workspace svcA have no cross-project ambiguity
+      const dataSameRoot = join(tmp, 'data-two-sessions-same-root');
+      const envSameRoot = { AGY_IDEA_MCP_URL: mock2.url, PLUGIN_DATA: dataSameRoot };
+      await runHookEvent('SessionStart', { conversationId: 'conv-same-1', workspacePaths: [svcA], cwd: svcA }, { env: envSameRoot });
+      await runHookEvent('SessionStart', { conversationId: 'conv-same-2', workspacePaths: [svcA], cwd: svcA }, { env: envSameRoot });
+      const routerSame = new IdeaBridgeRouter({ env: envSameRoot });
+      const sameRes = await routerSame.callCuratedTool('idea_search_symbol', { q: 'Foo' });
+      assert.ok(!sameRes.isError, 'Multiple sessions sharing one identical JVM root should route cleanly to svcA');
+      assert.equal(mock2.recordedCalls.at(-1).args.projectPath, canonicalizePath(svcA));
+      await routerSame.close();
+
       await routerFresh.close();
       await router.close();
     } finally {
@@ -1616,13 +1735,12 @@ test('13. review regressions: relative paths, 1-open-project safety, concurrent 
       await mock3.close();
     }
 
-    // 4. P1 #4: Stale knownOpenProjects TTL expires and catches newly opened second active project ambiguity
+    // 4. P1 #4: Stale knownOpenProjects TTL expires and catches newly opened second active project ambiguity (single multi-root session)
     const data4 = join(tmp, 'data-ttl');
     const mock4 = await startMockIdeaServer({ openProjects: [svcA, svcB] });
     const env4 = { AGY_IDEA_MCP_URL: mock4.url, PLUGIN_DATA: data4 };
     try {
-      await runHookEvent('SessionStart', { conversationId: 'conv-a', workspacePaths: [svcA], cwd: svcA }, { env: env4 });
-      await runHookEvent('SessionStart', { conversationId: 'conv-c', workspacePaths: [svcC], cwd: svcC }, { env: env4 });
+      await runHookEvent('SessionStart', { conversationId: 'conv-multi', workspacePaths: [svcA, svcC], cwd: svcA }, { env: env4 });
       const router = new IdeaBridgeRouter({ env: env4, openProjectsCacheTtlMs: 30 });
       const firstOk = await router.callCuratedTool('idea_search_symbol', { q: 'T1' });
       assert.ok(!firstOk.isError);

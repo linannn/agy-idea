@@ -245,6 +245,7 @@ export class IdeaBridgeRouter {
 
     const wsHints = loadActiveWorkspaceHints(this.dataDir);
     const fallbackRoots = [...wsHints.allRoots];
+    const crossSessionAmbiguous = wsHints.sessions.length > 1 && wsHints.allRoots.length > 1;
     if (fallbackRoots.length === 0) {
       const procCwd = process.cwd();
       const home = homedir();
@@ -292,6 +293,7 @@ export class IdeaBridgeRouter {
         matchCandidates: fallbackRoots,
         inferredRoots: [],
         displayCandidates: fallbackRoots,
+        crossSessionAmbiguous,
       };
     }
 
@@ -317,6 +319,9 @@ export class IdeaBridgeRouter {
 
   _selectProjectRoot(toolDef, rawArgs, resolved = this._resolveProjectCandidates(toolDef, rawArgs)) {
     const layer = resolved.activeLayer;
+    if (layer.crossSessionAmbiguous) {
+      return this._getProbeSentinelPath();
+    }
     const freshOpen = this._getFreshOpenProjects();
 
     if (freshOpen.length > 0 && layer.matchCandidates.length > 0) {
@@ -560,6 +565,7 @@ export class IdeaBridgeRouter {
     }
 
     // Self-healing retry when multiple projects, symlinks, or nested module roots cause noSuitableProjectError
+    const endpointHint = client?.endpointUrl ? ` on ${client.endpointUrl}` : '';
     if (outcome.failedStep && isNoSuitableProjectError(outcome.failedStep)) {
       const openProjects = extractOpenProjectsFromError(outcome.failedStep);
       this._setKnownOpenProjects(openProjects);
@@ -567,7 +573,7 @@ export class IdeaBridgeRouter {
         const resolved = this._resolveProjectCandidates(toolDef, rawArgs);
         const layer = resolved.activeLayer;
         const layerMatches = this._matchLayerAgainstOpenProjects(layer, openProjects);
-        const matchedCanon = layerMatches.length === 1 ? layerMatches[0] : '';
+        const matchedCanon = !layer.crossSessionAmbiguous && layerMatches.length === 1 ? layerMatches[0] : '';
         const ambiguousMatches = layerMatches.length > 1 ? layerMatches : [];
 
         const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
@@ -610,7 +616,7 @@ export class IdeaBridgeRouter {
                   `[agy-idea] ${scopePrefix} `
                   + `(matched: ${ambiguousMatches.join(', ')}). `
                   + `Pass explicit \`projectPath\` to avoid querying the wrong project. `
-                  + `Currently open IDEA project(s): ${openProjects.join(', ')}.`,
+                  + `Currently open IDEA project(s)${endpointHint}: ${openProjects.join(', ')}.`,
               },
             ],
           };
@@ -622,17 +628,19 @@ export class IdeaBridgeRouter {
                 {
                   type: 'text',
                   text:
-                    `[agy-idea] Target workspace is not open in IntelliJ IDEA `
+                    `[agy-idea] Target workspace is not open in IntelliJ IDEA${endpointHint} `
                     + `(resolved candidate(s) from ${layer.label}: ${layer.displayCandidates.join(', ')}). `
                     + `Currently open IDEA project(s): ${openProjects.join(', ')}. `
-                    + `Open this project in IDEA or pass explicit \`projectPath\`.`,
+                    + `Open this project in IDEA, pass explicit \`projectPath\`, or set \`AGY_IDEA_MCP_URL\` if it is open in another IDE instance.`,
                 },
               ],
             };
           }
-          const fallbackNote = layer.displayCandidates.length > 0
-            ? `fallback candidate(s): ${layer.displayCandidates.join(', ')}`
-            : 'no active JVM workspace hint recorded';
+          const fallbackNote = layer.crossSessionAmbiguous
+            ? `multiple active sessions span different workspaces: ${layer.displayCandidates.join(', ')}`
+            : (layer.displayCandidates.length > 0
+              ? `fallback candidate(s): ${layer.displayCandidates.join(', ')}`
+              : 'no active JVM workspace hint recorded');
           return {
             isError: true,
             content: [
@@ -641,8 +649,8 @@ export class IdeaBridgeRouter {
                 text:
                   `[agy-idea] Could not auto-determine target IntelliJ IDEA project `
                   + `(no explicit \`projectPath\` or workspace roots; ${fallbackNote}). `
-                  + `Currently open IDEA project(s): ${openProjects.join(', ')}. `
-                  + `Pass explicit \`projectPath\` and retry.`,
+                  + `Currently open IDEA project(s)${endpointHint}: ${openProjects.join(', ')}. `
+                  + `Pass explicit \`projectPath\` and retry (or set \`AGY_IDEA_MCP_URL\` if open in another IDE instance).`,
               },
             ],
           };
@@ -653,7 +661,7 @@ export class IdeaBridgeRouter {
           content: [
             {
               type: 'text',
-              text: '[agy-idea] No open IntelliJ IDEA project found. Open the project in IDEA or pass explicit `projectPath`.',
+              text: `[agy-idea] No open IntelliJ IDEA project found${endpointHint}. Open the project in IDEA, pass explicit \`projectPath\`, or set \`AGY_IDEA_MCP_URL\` if it is open in another IDE instance.`,
             },
           ],
         };
@@ -667,7 +675,7 @@ export class IdeaBridgeRouter {
           content: [
             {
               type: 'text',
-              text: '[agy-idea] No open IntelliJ IDEA project found. Open the project in IDEA or pass explicit `projectPath`.',
+              text: `[agy-idea] No open IntelliJ IDEA project found${endpointHint}. Open the project in IDEA, pass explicit \`projectPath\`, or set \`AGY_IDEA_MCP_URL\` if it is open in another IDE instance.`,
             },
           ],
         };
