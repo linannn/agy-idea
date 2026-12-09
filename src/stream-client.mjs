@@ -145,6 +145,7 @@ export class StreamableHttpClient {
         return this.serverInfo;
       } catch (err) {
         const failedSid = this.sessionId;
+        this._sessionEpoch++;
         this.initialized = false;
         this.sessionId = null;
         if (failedSid) {
@@ -251,6 +252,7 @@ export class StreamableHttpClient {
     }
 
     const reqCloseEpoch = this._closeEpoch;
+    const reqSessionEpoch = this._sessionEpoch;
     await new Promise((resolve, reject) => {
       let settled = false;
       let req;
@@ -281,7 +283,12 @@ export class StreamableHttpClient {
           const statusCode = res.statusCode || 500;
           if (statusCode >= 200 && statusCode < 300) {
             const newSid = res.headers['mcp-session-id'];
-            if (this._closeEpoch === reqCloseEpoch && typeof newSid === 'string' && newSid.trim()) {
+            if (
+              this._closeEpoch === reqCloseEpoch
+              && this._sessionEpoch === reqSessionEpoch
+              && typeof newSid === 'string'
+              && newSid.trim()
+            ) {
               this.sessionId = newSid.trim();
             }
             res.resume();
@@ -336,6 +343,7 @@ export class StreamableHttpClient {
           throw err;
         }
         if (!this._connectingPromise && this._sessionEpoch === usedEpoch && this.sessionId === usedSessionId) {
+          this._sessionEpoch++;
           this.initialized = false;
           this.sessionId = null;
         }
@@ -377,6 +385,7 @@ export class StreamableHttpClient {
     }
 
     const reqCloseEpoch = this._closeEpoch;
+    const reqSessionEpoch = this._sessionEpoch;
     return new Promise((resolve, reject) => {
       let settled = false;
       let req;
@@ -423,7 +432,12 @@ export class StreamableHttpClient {
           }
 
           const newSid = res.headers['mcp-session-id'];
-          if (this._closeEpoch === reqCloseEpoch && typeof newSid === 'string' && newSid.trim()) {
+          if (
+            this._closeEpoch === reqCloseEpoch
+            && this._sessionEpoch === reqSessionEpoch
+            && typeof newSid === 'string'
+            && newSid.trim()
+          ) {
             this.sessionId = newSid.trim();
           }
 
@@ -459,7 +473,9 @@ export class StreamableHttpClient {
                 parseSseMessages(`${sseBuf}\n\n`, handleRpcMessage);
               }
               if (!settled) {
-                finishReject(new Error(`SSE stream closed before receiving response for ${method} (id=${reqId})`));
+                const sseErr = new Error(`SSE stream closed before receiving response for ${method} (id=${reqId})`);
+                sseErr.code = 'ERR_SSE_PREMATURE_CLOSE';
+                finishReject(sseErr);
               }
             });
             res.on('close', () => {

@@ -437,7 +437,7 @@ function isStopGuardEnabled(env, dataDir) {
   return true;
 }
 
-export function extractLintErrorsFromToolResult(toolResult) {
+function parseLintToolResult(toolResult) {
   if (!toolResult || toolResult.isError) return null;
 
   const payloads = [];
@@ -461,6 +461,8 @@ export function extractLintErrorsFromToolResult(toolResult) {
 
   const errors = [];
   const seen = new Set();
+  const incompleteItems = [];
+  const seenIncomplete = new Set();
 
   for (const data of payloads) {
     const fileItems = Array.isArray(data?.items)
@@ -468,6 +470,15 @@ export function extractLintErrorsFromToolResult(toolResult) {
       : (Array.isArray(data) ? data : []);
     for (const fileItem of fileItems) {
       const filePath = String(fileItem?.filePath || fileItem?.file || '').trim();
+      const timedOut = fileItem?.timedOut === true;
+      const notAnalyzed = typeof fileItem?.notAnalyzedReason === 'string' && fileItem.notAnalyzedReason.trim().length > 0;
+      if (timedOut || notAnalyzed) {
+        const incompleteKey = filePath || '__unknown__';
+        if (!seenIncomplete.has(incompleteKey)) {
+          seenIncomplete.add(incompleteKey);
+          incompleteItems.push({ filePath });
+        }
+      }
       const problems = Array.isArray(fileItem?.problems) ? fileItem.problems : [];
       for (const prob of problems) {
         const sev = String(prob?.severity || 'ERROR').toUpperCase();
@@ -483,7 +494,12 @@ export function extractLintErrorsFromToolResult(toolResult) {
     }
   }
 
-  return errors;
+  return { errors, incompleteItems };
+}
+
+export function extractLintErrorsFromToolResult(toolResult) {
+  const parsed = parseLintToolResult(toolResult);
+  return parsed ? parsed.errors : null;
 }
 
 export function formatStopContinuationReason(errors) {
@@ -674,12 +690,17 @@ export async function runHookEvent(eventName, payload = {}, { env = process.env 
           },
           { deadlineMs },
         );
-        const batchErrors = extractLintErrorsFromToolResult(lintRes);
-        if (batchErrors === null) {
+        const parsedBatch = parseLintToolResult(lintRes);
+        if (parsedBatch === null) {
           unresolvedFiles.push(...batchFiles);
-        } else if (batchErrors.length > 0) {
-          allErrors.push(...batchErrors);
-          unresolvedFiles.push(...resolveErroredBatchFiles(batchFiles, batchErrors, rootKey));
+        } else {
+          if (parsedBatch.errors.length > 0) {
+            allErrors.push(...parsedBatch.errors);
+          }
+          const unresolvedEntries = [...parsedBatch.errors, ...parsedBatch.incompleteItems];
+          if (unresolvedEntries.length > 0) {
+            unresolvedFiles.push(...resolveErroredBatchFiles(batchFiles, unresolvedEntries, rootKey));
+          }
         }
       }
     } catch {

@@ -49,7 +49,13 @@ const NON_IDEMPOTENT_UPSTREAM_TOOLS = new Set([
 function isRecoverableConnectionError(err) {
   if (!err) return false;
   const code = String(err.code || '');
-  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE' || code === 'EHOSTUNREACH') {
+  if (
+    code === 'ECONNREFUSED'
+    || code === 'ECONNRESET'
+    || code === 'EPIPE'
+    || code === 'EHOSTUNREACH'
+    || code === 'ERR_SSE_PREMATURE_CLOSE'
+  ) {
     return true;
   }
   const msg = String(err.message || '');

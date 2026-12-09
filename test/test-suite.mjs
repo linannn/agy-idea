@@ -170,12 +170,14 @@ async function startMockIdeaServer(options = {}) {
 
         if (name === 'lint_files') {
           const files = Array.isArray(callArgs.files) ? callArgs.files : [];
-          const items = files.map((f) => ({
-            filePath: f,
-            notAnalyzedReason: null,
-            timedOut: false,
-            problems: lintProblemsByRelPath[f] || [],
-          }));
+          const items = typeof options.lintHandler === 'function'
+            ? options.lintHandler(files, resolvedProject, callArgs)
+            : files.map((f) => ({
+              filePath: f,
+              notAnalyzedReason: null,
+              timedOut: false,
+              problems: lintProblemsByRelPath[f] || [],
+            }));
           const payload = { items, more: false };
           sendReply(res, sid, {
             jsonrpc: '2.0',
@@ -2712,6 +2714,379 @@ test('17. review fixes: Stop guard retains unresolved errors across continuation
     assert.equal(activeSessions.size, 0, 'No leaked sessions after failed-reconnect fallback recovery');
   } finally {
     await new Promise((resolve) => srv.close(resolve));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('18. review fixes: Stop retains timedOut/notAnalyzed files on continuation, late session responses do not clobber new sessionId, and premature SSE end reconnects read-only tools safely', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-review18-'));
+  const dataDir = join(tmp, 'plugin-data');
+  const projDir = join(tmp, 'kt-app');
+  const fileA = join(projDir, 'src', 'A.kt');
+  const fileB = join(projDir, 'src', 'B.kt');
+  mkdirSync(dirname(fileA), { recursive: true });
+  writeFileSync(join(projDir, 'pom.xml'), '<project/>');
+  writeFileSync(fileA, 'fun a() = badA()');
+  writeFileSync(fileB, 'fun b() = badB()');
+
+  try {
+    // 1. I01: Partial timeout / notAnalyzed files in a batch are carried into continuation only when errors exist
+    let lintMode = 'a-err-b-timeout';
+    const mockLint = await startMockIdeaServer({
+      openProjects: [projDir],
+      lintHandler: (files) => files.map((f) => {
+        if (lintMode === 'a-err-b-timeout') {
+          if (f === 'src/A.kt') {
+            return {
+              filePath: f,
+              notAnalyzedReason: null,
+              timedOut: false,
+              problems: [{ severity: 'ERROR', description: 'unresolved badA', line: 1, column: 11 }],
+            };
+          }
+          if (f === 'src/B.kt') {
+            return { filePath: f, notAnalyzedReason: null, timedOut: true, problems: [] };
+          }
+        } else if (lintMode === 'a-clean-b-err') {
+          if (f === 'src/B.kt') {
+            return {
+              filePath: f,
+              notAnalyzedReason: null,
+              timedOut: false,
+              problems: [{ severity: 'ERROR', description: 'unresolved badB', line: 1, column: 11 }],
+            };
+          }
+        } else if (lintMode === 'only-timeout') {
+          return { filePath: f, notAnalyzedReason: null, timedOut: f === 'src/B.kt', problems: [] };
+        } else if (lintMode === 'a-err-b-excluded') {
+          if (f === 'src/A.kt') {
+            return {
+              filePath: f,
+              notAnalyzedReason: null,
+              timedOut: false,
+              problems: [{ severity: 'ERROR', description: 'unresolved badA', line: 1, column: 11 }],
+            };
+          }
+          return { filePath: f, notAnalyzedReason: 'File is excluded', timedOut: false, problems: [] };
+        } else if (lintMode === 'a-clean-b-excluded') {
+          return {
+            filePath: f,
+            notAnalyzedReason: f === 'src/B.kt' ? 'File is excluded' : null,
+            timedOut: false,
+            problems: [],
+          };
+        }
+        return { filePath: f, notAnalyzedReason: null, timedOut: false, problems: [] };
+      }),
+    });
+
+    const envLint = {
+      AGY_IDEA_MCP_URL: mockLint.url,
+      PLUGIN_DATA: dataDir,
+      AGY_IDEA_MAX_CONTINUATIONS: '3',
+    };
+
+    try {
+      // 1a. A fails + B times out -> Stop continues and retains BOTH A and B; fixing A still checks B and catches B's error
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envLint },
+      );
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: envLint },
+      );
+      const stop1 = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: envLint },
+      );
+      assert.equal(stop1.decision, 'continue');
+      assert.match(stop1.reason, /src\/A\.kt:1:11/);
+      assert.deepEqual([...mockLint.recordedCalls.at(-1).args.files].sort(), ['src/A.kt', 'src/B.kt']);
+
+      lintMode = 'a-clean-b-err';
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envLint },
+      );
+      const stop2 = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        { env: envLint },
+      );
+      assert.equal(stop2.decision, 'continue', 'Timed-out file B must be carried into continuation and caught once A is fixed');
+      assert.match(stop2.reason, /src\/B\.kt:1:11/);
+      assert.doesNotMatch(stop2.reason, /src\/A\.kt/);
+      assert.deepEqual([...mockLint.recordedCalls.at(-1).args.files].sort(), ['src/A.kt', 'src/B.kt']);
+
+      lintMode = 'all-clean';
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: envLint },
+      );
+      const stop3 = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-timeout', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        { env: envLint },
+      );
+      assert.equal(stop3.decision, 'stop');
+      assert.deepEqual(mockLint.recordedCalls.at(-1).args.files, ['src/B.kt']);
+
+      // 1b. Fail-open invariant: pure timeout with zero confirmed errors must NOT block Stop
+      lintMode = 'only-timeout';
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-only-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envLint },
+      );
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-only-timeout', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: envLint },
+      );
+      const pureTimeoutStop = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-only-timeout', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: envLint },
+      );
+      assert.equal(pureTimeoutStop.decision, 'stop', 'Pure timeout without confirmed errors must fail open');
+
+      // 1c. Permanent notAnalyzedReason carried alongside error does not loop once the real error is fixed
+      lintMode = 'a-err-b-excluded';
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-excluded', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envLint },
+      );
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-excluded', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileB } } },
+        { env: envLint },
+      );
+      const exclStop1 = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-excluded', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        { env: envLint },
+      );
+      assert.equal(exclStop1.decision, 'continue');
+
+      lintMode = 'a-clean-b-excluded';
+      await runHookEvent(
+        'PostToolUse',
+        { conversationId: 'conv-excluded', workspacePaths: [projDir], toolCall: { name: 'edit_file', args: { Path: fileA } } },
+        { env: envLint },
+      );
+      const exclStop2 = await runHookEvent(
+        'Stop',
+        { conversationId: 'conv-excluded', workspacePaths: [projDir], terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        { env: envLint },
+      );
+      assert.equal(exclStop2.decision, 'stop', 'Once A is clean, persistent notAnalyzedReason on B must stop cleanly');
+      assert.deepEqual([...mockLint.recordedCalls.at(-1).args.files].sort(), ['src/A.kt', 'src/B.kt']);
+    } finally {
+      await mockLint.close();
+    }
+
+    // 2. I03: Late 200 response carrying expired s1 header must not overwrite newer s2 sessionId or leak s2 on close
+    let sessionSeq = 0;
+    const liveSessions = new Set();
+    const deletedSessions = [];
+    const seenToolSessionIds = [];
+    let releaseSlowReq = null;
+    let onSlowReqArrived = null;
+
+    const lateSidSrv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'DELETE') {
+          const sid = req.headers['mcp-session-id'];
+          if (sid) {
+            deletedSessions.push(sid);
+            liveSessions.delete(sid);
+          }
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (body.id === undefined) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          const sid = `s${++sessionSeq}`;
+          liveSessions.add(sid);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } },
+          }));
+          return;
+        }
+        const sid = req.headers['mcp-session-id'];
+        const q = body.params?.arguments?.q || '';
+        if (q === 'SlowOnS1') {
+          seenToolSessionIds.push({ q, sid });
+          releaseSlowReq = () => {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: 'src/Slow.kt' }], more: false }) }] },
+            }));
+          };
+          onSlowReqArrived?.();
+          return;
+        }
+        if (!sid || !liveSessions.has(sid)) {
+          res.writeHead(404);
+          res.end('Session expired');
+          return;
+        }
+        seenToolSessionIds.push({ q, sid });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: `src/${q}.kt` }], more: false }) }] },
+        }));
+      });
+    });
+    await new Promise((resolve) => lateSidSrv.listen(0, '127.0.0.1', resolve));
+    const lateSidUrl = `http://127.0.0.1:${lateSidSrv.address().port}/stream`;
+
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: lateSidUrl, PLUGIN_DATA: join(tmp, 'data-late-sid') },
+      });
+      const warm = await router.callCuratedTool('idea_search_symbol', { q: 'Warm', projectPath: projDir });
+      assert.ok(!warm.isError);
+      assert.equal(router.client.sessionId, 's1');
+
+      const slowArrivedP = new Promise((resolve) => {
+        onSlowReqArrived = resolve;
+      });
+      const slowP = router.callCuratedTool('idea_search_symbol', { q: 'SlowOnS1', projectPath: projDir });
+      await slowArrivedP;
+
+      // Expire s1 while SlowOnS1 is still in flight; Trigger404 reconnects on s2
+      liveSessions.delete('s1');
+      const reconnRes = await router.callCuratedTool('idea_search_symbol', { q: 'Trigger404', projectPath: projDir });
+      assert.ok(!reconnRes.isError);
+      assert.equal(router.client.sessionId, 's2');
+
+      // Now deliver SlowOnS1's late 200 response carrying stale mcp-session-id: s1
+      releaseSlowReq();
+      const slowRes = await slowP;
+      assert.ok(!slowRes.isError, 'In-flight request from previous session epoch should still resolve');
+      assert.equal(router.client.sessionId, 's2', 'Stale response header must never revert client sessionId back to s1');
+
+      // Subsequent request must continue using s2 without another 404 reconnect
+      const afterLate = await router.callCuratedTool('idea_search_symbol', { q: 'AfterLate', projectPath: projDir });
+      assert.ok(!afterLate.isError);
+      assert.equal(sessionSeq, 2, 'Must not trigger a 3rd initialize after late s1 response');
+      assert.deepEqual(seenToolSessionIds.at(-1), { q: 'AfterLate', sid: 's2' });
+
+      await router.close();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(deletedSessions.includes('s2'), `close() must DELETE active session s2 (deleted=${deletedSessions.join(',')})`);
+      assert.equal(liveSessions.size, 0, 'All active sessions must be cleaned up on close');
+    } finally {
+      await new Promise((resolve) => lateSidSrv.close(resolve));
+    }
+
+    // 3. I05: Premature clean SSE end reconnects & replays read-only tools, but never replays non-idempotent tools
+    let sseInitSeq = 0;
+    let searchCalls = 0;
+    let buildCalls = 0;
+    const sseEndSrv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'DELETE') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (body.id === undefined) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          const sid = `sse-s${++sseInitSeq}`;
+          res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'IntelliJ IDEA' } },
+          }));
+          return;
+        }
+        const sid = req.headers['mcp-session-id'];
+        const toolName = body.params?.name;
+        if (toolName === 'search_symbol') {
+          searchCalls++;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'mcp-session-id': sid });
+          res.write('event: message\n');
+          res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'debug' } })}\n\n`);
+          if (searchCalls === 1) {
+            // End SSE cleanly before delivering JSON-RPC result
+            res.end();
+            return;
+          }
+          res.write('event: message\n');
+          res.write(`data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ items: [{ filePath: 'src/A.kt' }], more: false }) }] },
+          })}\n\n`);
+          res.end();
+          return;
+        }
+        if (toolName === 'build_project') {
+          buildCalls++;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'mcp-session-id': sid });
+          res.write('event: message\n');
+          res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info' } })}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': sid });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'OK' }] } }));
+      });
+    });
+    await new Promise((resolve) => sseEndSrv.listen(0, '127.0.0.1', resolve));
+    const sseEndUrl = `http://127.0.0.1:${sseEndSrv.address().port}/stream`;
+
+    try {
+      const router = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: sseEndUrl, PLUGIN_DATA: join(tmp, 'data-sse-end') },
+      });
+      const searchRes = await router.callCuratedTool('idea_search_symbol', { q: 'Foo', projectPath: projDir });
+      assert.ok(!searchRes.isError, 'Read-only tool must automatically reconnect and replay after premature SSE end');
+      assert.equal(searchCalls, 2, 'Read-only tool should be sent twice (initial + reconnect replay)');
+      assert.equal(sseInitSeq, 2, 'Premature SSE end must retire stale client and open a fresh session');
+
+      const buildRes = await router.callCuratedTool('idea_build_project', { projectPath: projDir });
+      assert.equal(buildRes.isError, true, 'Non-idempotent tool must return error on premature SSE end');
+      assert.equal(buildCalls, 1, 'Non-idempotent build_project must NOT auto-replay after premature SSE end');
+      assert.match(buildRes.content[0].text, /Not auto-replaying to avoid duplicate execution/);
+
+      await router.close();
+    } finally {
+      await new Promise((resolve) => sseEndSrv.close(resolve));
+    }
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
