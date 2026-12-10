@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalizePath,
@@ -8,11 +9,13 @@ import {
   findDisabledMcpPlugins,
   inferProjectRootFromPath,
   isNoSuitableProjectError,
+  isSubpathOrEqual,
   isVirtualIdePath,
   loadActiveWorkspaceHints,
   matchOpenProjectRoots,
   pathsEqual,
   resolveDataDir,
+  toPosixPath,
   validateStreamUrl,
 } from './discovery.mjs';
 import { discoverAndConnectIdeaClient } from './stream-client.mjs';
@@ -84,6 +87,31 @@ async function runWithConcurrency(items, concurrency, worker) {
     }),
   );
   return results;
+}
+
+function findOutOfProjectRelativeTargets(baseRoot, targetProjectPath, relativePaths) {
+  const root = typeof baseRoot === 'string' ? baseRoot : (baseRoot?.root || '');
+  if (!root || !targetProjectPath || pathsEqual(root, targetProjectPath)) {
+    return [];
+  }
+  if (!Array.isArray(relativePaths) || relativePaths.length === 0) {
+    return [];
+  }
+  const outside = [];
+  for (const relPath of relativePaths) {
+    const relPosix = toPosixPath(relPath).replace(/^\.\//, '');
+    if (!relPosix) continue;
+    const anchored = canonicalizePath(resolve(root, relPosix));
+    if (
+      anchored
+      && isSubpathOrEqual(root, anchored)
+      && existsSync(anchored)
+      && !isSubpathOrEqual(targetProjectPath, anchored)
+    ) {
+      outside.push({ raw: relPath, anchored });
+    }
+  }
+  return outside;
 }
 
 function resolveRawOpenProjectPath(openProjects, matchedCanon) {
@@ -230,11 +258,16 @@ export class IdeaBridgeRouter {
 
     const argFilePaths = [];
     const argInferredRoots = [];
+    const argRelativePaths = [];
     const rawHints = toolDef.extractPathHints ? toolDef.extractPathHints(rawArgs) : [];
     for (const h of rawHints) {
       const trimmed = typeof h === 'string' ? h.trim() : '';
+      if (!trimmed || isVirtualIdePath(trimmed)) {
+        continue;
+      }
       // Only absolute paths / file:// URIs carry workspace root information; relative paths must not pollute authoritative hints
-      if (!trimmed || isVirtualIdePath(trimmed) || (!isAbsolute(trimmed) && !trimmed.startsWith('file://'))) {
+      if (!isAbsolute(trimmed) && !trimmed.startsWith('file://')) {
+        argRelativePaths.push(trimmed);
         continue;
       }
       const canonH = canonicalizePath(trimmed);
@@ -247,6 +280,7 @@ export class IdeaBridgeRouter {
     }
     const uniqueArgFiles = [...new Set(argFilePaths)];
     const uniqueArgRoots = [...new Set(argInferredRoots)];
+    const uniqueArgRelativePaths = [...new Set(argRelativePaths)];
     const upstreamRoots = [...this.upstreamRoots];
 
     const wsHints = loadActiveWorkspaceHints(this.dataDir);
@@ -307,6 +341,7 @@ export class IdeaBridgeRouter {
       explicitProjectPath,
       argFilePaths: uniqueArgFiles,
       argInferredRoots: uniqueArgRoots,
+      argRelativePaths: uniqueArgRelativePaths,
       upstreamRoots,
       fallbackRoots,
       activeLayer,
@@ -441,25 +476,43 @@ export class IdeaBridgeRouter {
         },
       ],
     });
-    const getRelativeBaseRoot = (resolved) => resolved.explicitProjectPath
-      || (resolved.activeLayer.kind === 'upstreamRoots' && resolved.upstreamRoots.length === 1
-        ? { root: resolved.upstreamRoots[0], implicit: true }
-        : '');
+    const needsFreshUpstreamRoots = (resolved) => (
+      resolved.activeLayer.kind !== 'explicit'
+      && (resolved.activeLayer.kind !== 'argHints' || resolved.argRelativePaths.length > 0)
+    );
+    const getRelativeBaseRoot = (resolved, projectRoot = '') => {
+      if (resolved.explicitProjectPath) {
+        return resolved.explicitProjectPath;
+      }
+      if (
+        !this.upstreamRootsStale
+        && resolved.upstreamRoots.length === 1
+        && (
+          resolved.activeLayer.kind === 'upstreamRoots'
+          || (
+            resolved.activeLayer.kind === 'argHints'
+            && (
+              !projectRoot
+              || isSubpathOrEqual(projectRoot, resolved.upstreamRoots[0])
+              || isSubpathOrEqual(resolved.upstreamRoots[0], projectRoot)
+            )
+          )
+        )
+      ) {
+        return { root: resolved.upstreamRoots[0], implicit: true };
+      }
+      return '';
+    };
 
     const initialResolved = this._resolveProjectCandidates(toolDef, rawArgs);
-    if (
-      this.upstreamRootsStale
-      && initialResolved.activeLayer.kind !== 'explicit'
-      && initialResolved.activeLayer.kind !== 'argHints'
-    ) {
+    if (this.upstreamRootsStale && needsFreshUpstreamRoots(initialResolved)) {
       return staleRootsResult();
     }
-    const initialRelativeBaseRoot = getRelativeBaseRoot(initialResolved);
 
     const executeWithRoot = async (
       activeClient,
       projectRoot,
-      { probeFirstOnBatch = false, relativeBaseRoot = initialRelativeBaseRoot } = {},
+      { probeFirstOnBatch = false, relativeBaseRoot = '' } = {},
     ) => {
       const steps = toolDef.buildSteps(rawArgs || {}, projectRoot, relativeBaseRoot);
       const runOneStep = async (step) => {
@@ -533,17 +586,37 @@ export class IdeaBridgeRouter {
       return { failedStep: null, stepResults };
     };
 
-    const initialRoot = this._selectProjectRoot(toolDef, rawArgs, initialResolved);
+    let initialRoot = this._selectProjectRoot(toolDef, rawArgs, initialResolved);
+    let initialRelativeBaseRoot = getRelativeBaseRoot(initialResolved, initialRoot);
+    let fellBackToBaseRoot = false;
+    if (
+      initialRoot
+      && initialRoot !== probeSentinel
+      && findOutOfProjectRelativeTargets(initialRelativeBaseRoot, initialRoot, initialResolved.argRelativePaths).length > 0
+    ) {
+      const baseRoot = typeof initialRelativeBaseRoot === 'string'
+        ? initialRelativeBaseRoot
+        : (initialRelativeBaseRoot?.root || '');
+      if (baseRoot && !pathsEqual(baseRoot, initialRoot)) {
+        initialRoot = baseRoot;
+        initialRelativeBaseRoot = getRelativeBaseRoot(initialResolved, initialRoot);
+        fellBackToBaseRoot = true;
+      }
+    }
     let activeRoot = initialRoot;
     const probeFirstOnBatch =
       !initialRoot
       || initialRoot === probeSentinel
+      || fellBackToBaseRoot
       || (!initialResolved.explicitProjectPath && this._getFreshOpenProjects().length === 0);
     const plannedSteps = toolDef.buildSteps(rawArgs || {}, initialRoot, initialRelativeBaseRoot);
     const canReplayOnDisconnect = plannedSteps.every((s) => !NON_IDEMPOTENT_UPSTREAM_TOOLS.has(s.tool));
     let outcome;
     try {
-      outcome = await executeWithRoot(client, initialRoot, { probeFirstOnBatch });
+      outcome = await executeWithRoot(client, initialRoot, {
+        probeFirstOnBatch,
+        relativeBaseRoot: initialRelativeBaseRoot,
+      });
     } catch (connErr) {
       if (!isRecoverableConnectionError(connErr)) {
         return {
@@ -591,7 +664,10 @@ export class IdeaBridgeRouter {
         };
       }
       try {
-        outcome = await executeWithRoot(client, initialRoot, { probeFirstOnBatch });
+        outcome = await executeWithRoot(client, initialRoot, {
+          probeFirstOnBatch,
+          relativeBaseRoot: initialRelativeBaseRoot,
+        });
       } catch (retryErr) {
         return {
           isError: true,
@@ -608,7 +684,7 @@ export class IdeaBridgeRouter {
       if (openProjects.length > 0) {
         const resolved = this._resolveProjectCandidates(toolDef, rawArgs);
         const layer = resolved.activeLayer;
-        if (this.upstreamRootsStale && layer.kind !== 'explicit' && layer.kind !== 'argHints') {
+        if (this.upstreamRootsStale && needsFreshUpstreamRoots(resolved)) {
           return staleRootsResult();
         }
         const layerMatches = this._matchLayerAgainstOpenProjects(layer, openProjects);
@@ -617,6 +693,31 @@ export class IdeaBridgeRouter {
 
         const targetProjectPath = resolveRawOpenProjectPath(openProjects, matchedCanon);
         if (targetProjectPath && targetProjectPath !== initialRoot) {
+          const retryRelativeBaseRoot = getRelativeBaseRoot(resolved, targetProjectPath);
+          const outsideTargets = findOutOfProjectRelativeTargets(
+            retryRelativeBaseRoot,
+            targetProjectPath,
+            resolved.argRelativePaths,
+          );
+          if (outsideTargets.length > 0) {
+            const baseRoot = typeof retryRelativeBaseRoot === 'string'
+              ? retryRelativeBaseRoot
+              : (retryRelativeBaseRoot?.root || '');
+            const preview = outsideTargets.slice(0, 3).map((t) => t.raw).join(', ');
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `[agy-idea] Target path(s) (${preview}) resolve under "${baseRoot}" outside open IntelliJ IDEA project "${targetProjectPath}". `
+                    + `Refusing to reroute to the nested project to avoid operating on a different file. `
+                    + `Open "${baseRoot}" in IntelliJ IDEA${endpointHint} and retry`
+                    + ` (currently open: ${openProjects.join(', ')}).`,
+                },
+              ],
+            };
+          }
           if (this._closeEpoch !== callCloseEpoch) {
             return {
               isError: true,
@@ -633,7 +734,7 @@ export class IdeaBridgeRouter {
             activeRoot = targetProjectPath;
             outcome = await executeWithRoot(client, targetProjectPath, {
               probeFirstOnBatch: false,
-              relativeBaseRoot: getRelativeBaseRoot(resolved),
+              relativeBaseRoot: retryRelativeBaseRoot,
             });
           } catch (err) {
             return {

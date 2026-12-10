@@ -3622,9 +3622,13 @@ test('20. symlink install protection (I01), rerouted relative path anchoring (I0
     mkdirSync(join(monoDir, 'src'), { recursive: true });
     mkdirSync(join(modDir, 'src'), { recursive: true });
     writeFileSync(join(monoDir, 'settings.gradle'), 'include(":module")\n');
+    writeFileSync(join(monoDir, 'build.gradle.kts'), '// root\n');
     writeFileSync(join(modDir, 'build.gradle'), 'plugins { id "java" }\n');
+    writeFileSync(join(modDir, 'build.gradle.kts'), '// module\n');
     writeFileSync(join(monoDir, 'src', 'Item.kt'), 'class RootItem\n');
     writeFileSync(join(modDir, 'src', 'Item.kt'), 'class ModuleItem\n');
+    writeFileSync(join(modDir, 'src', 'Other.kt'), 'class ModuleOther\n');
+    writeFileSync(join(modDir, 'src', 'ModuleOnly.kt'), 'class ModuleOnly\n');
     const canonMono = canonicalizePath(monoDir);
     const canonMod = canonicalizePath(modDir);
 
@@ -3681,6 +3685,38 @@ test('20. symlink install protection (I01), rerouted relative path anchoring (I0
       assert.equal(canonicalizePath(lastSym.args.projectPath), canonMono);
       assert.equal(lastSym.args.filePath, 'module/src/Item.kt');
 
+      // I2: mixed absolute + relative paths in a batch keep single upstreamRoot as relative base
+      const mixedDiagRes = await parentRouter.callCuratedTool('idea_diagnostics', {
+        files: ['src/Item.kt', join(modDir, 'src', 'Other.kt')],
+      });
+      assert.ok(!mixedDiagRes.isError);
+      const mixedDiagCall = parentMock.recordedCalls.filter((c) => c.name === 'lint_files').at(-1);
+      assert.equal(canonicalizePath(mixedDiagCall.args.projectPath), canonMono);
+      assert.deepEqual(mixedDiagCall.args.files, ['module/src/Item.kt', 'module/src/Other.kt']);
+
+      // Unrelated project absolute hint must not adopt unrelated workspace root prefix for relative items
+      const unrelatedDir = join(tmp, 'unrelated-i02');
+      mkdirSync(join(unrelatedDir, 'src'), { recursive: true });
+      writeFileSync(join(unrelatedDir, 'pom.xml'), '<project/>');
+      writeFileSync(join(unrelatedDir, 'src', 'Ext.kt'), 'class Ext\n');
+      const unrelatedMock = await startMockIdeaServer({ openProjects: [unrelatedDir] });
+      try {
+        const unrelatedRouter = new IdeaBridgeRouter({
+          env: { AGY_IDEA_MCP_URL: unrelatedMock.url, PLUGIN_DATA: join(tmp, 'data-i02-unrelated') },
+        });
+        unrelatedRouter.setUpstreamRoots([pathToFileURL(modDir).href]);
+        const unrelatedRes = await unrelatedRouter.callCuratedTool('idea_diagnostics', {
+          files: ['src/Item.kt', join(unrelatedDir, 'src', 'Ext.kt')],
+        });
+        assert.ok(!unrelatedRes.isError);
+        const unrelatedCall = unrelatedMock.recordedCalls.filter((c) => c.name === 'lint_files').at(-1);
+        assert.equal(canonicalizePath(unrelatedCall.args.projectPath), canonicalizePath(unrelatedDir));
+        assert.deepEqual(unrelatedCall.args.files, ['src/Item.kt', 'src/Ext.kt']);
+        await unrelatedRouter.close();
+      } finally {
+        await unrelatedMock.close();
+      }
+
       // Implicit base fallback must not match files outside projectRoot via leading ".."
       const outsidePeer = join(tmp, 'outside-peer.kt');
       writeFileSync(outsidePeer, 'class Outside\n');
@@ -3713,16 +3749,65 @@ test('20. symlink install protection (I01), rerouted relative path anchoring (I0
       assert.equal(canonicalizePath(fromParentCall.args.projectPath), canonMod);
       assert.equal(fromParentCall.args.filePath, 'src/Item.kt');
 
-      // Already submodule-relative path passed with parent projectPath is preserved when outside submodule
-      const keepSubRel = await modRouter.callCuratedTool('idea_symbol_info', {
+      // I1: explicit parent projectPath with an existing root-level relative file MUST NOT silently reroute
+      // to a same-named file inside an opened submodule (especially for write tools like rename)
+      const callsBeforeRootRename = modMock.recordedCalls.length;
+      const blockedRootRename = await modRouter.callCuratedTool('idea_rename_symbol', {
+        projectPath: monoDir,
+        pathInProject: 'build.gradle.kts',
+        symbolName: 'rootTask',
+        newName: 'renamedTask',
+      });
+      assert.equal(blockedRootRename.isError, true);
+      assert.match(blockedRootRename.content[0].text, /Refusing to reroute/);
+      const rootRenameCalls = modMock.recordedCalls.slice(callsBeforeRootRename);
+      assert.equal(rootRenameCalls.length, 1, 'Must stop after parent projectPath rejection without retrying submodule');
+      assert.equal(canonicalizePath(rootRenameCalls[0].args.projectPath), canonMono);
+
+      const callsBeforeRootSym = modMock.recordedCalls.length;
+      const blockedRootSym = await modRouter.callCuratedTool('idea_symbol_info', {
         projectPath: monoDir,
         filePath: 'src/Item.kt',
         line: 1,
         column: 7,
       });
+      assert.equal(blockedRootSym.isError, true);
+      assert.match(blockedRootSym.content[0].text, /Refusing to reroute/);
+      assert.equal(modMock.recordedCalls.length - callsBeforeRootSym, 1);
+
+      // Submodule-only relative path (does not exist under parent root) is still preserved on submodule retry
+      const keepSubRel = await modRouter.callCuratedTool('idea_symbol_info', {
+        projectPath: monoDir,
+        filePath: 'src/ModuleOnly.kt',
+        line: 1,
+        column: 7,
+      });
       assert.ok(!keepSubRel.isError);
       const keepSubCall = modMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1);
-      assert.equal(keepSubCall.args.filePath, 'src/Item.kt');
+      assert.equal(canonicalizePath(keepSubCall.args.projectPath), canonMod);
+      assert.equal(keepSubCall.args.filePath, 'src/ModuleOnly.kt');
+
+      // Cached open submodule must not bypass I1 guard for single parent upstreamRoot or mixed argHints
+      modRouter.setUpstreamRoots([pathToFileURL(monoDir).href]);
+      const callsBeforeWsRootLint = modMock.recordedCalls.length;
+      const blockedWsRootLint = await modRouter.callCuratedTool('idea_diagnostics', {
+        files: ['build.gradle.kts'],
+      });
+      assert.equal(blockedWsRootLint.isError, true);
+      assert.match(blockedWsRootLint.content[0].text, /Refusing to reroute/);
+      const wsRootLintCalls = modMock.recordedCalls.slice(callsBeforeWsRootLint);
+      assert.equal(wsRootLintCalls.length, 1, 'Cached open submodule must not be queried with parent-root file');
+      assert.equal(canonicalizePath(wsRootLintCalls[0].args.projectPath), canonMono);
+
+      const callsBeforeMixedRootLint = modMock.recordedCalls.length;
+      const blockedMixedRootLint = await modRouter.callCuratedTool('idea_diagnostics', {
+        files: [join(modDir, 'src', 'Other.kt'), 'build.gradle.kts'],
+      });
+      assert.equal(blockedMixedRootLint.isError, true);
+      assert.match(blockedMixedRootLint.content[0].text, /Refusing to reroute/);
+      const mixedRootLintCalls = modMock.recordedCalls.slice(callsBeforeMixedRootLint);
+      assert.equal(mixedRootLintCalls.length, 1);
+      assert.equal(canonicalizePath(mixedRootLintCalls[0].args.projectPath), canonMono);
 
       // Subdirectory workspace root does not duplicate "src/" when caller passes project-relative path,
       // while workspace-relative "Item.kt" re-anchors to "src/Item.kt"
@@ -3843,6 +3928,16 @@ test('20. symlink install protection (I01), rerouted relative path anchoring (I0
       });
       assert.ok(!absDuringStale.result.isError);
       assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonB);
+
+      // Mixed absolute + relative paths still depend on workspace roots and must be blocked while stale
+      const callsBeforeMixedStale = mockRoots.recordedCalls.length;
+      const mixedDuringStale = await callAndWait(10, 'tools/call', {
+        name: 'idea_diagnostics',
+        arguments: { files: [fileB, 'src/App.kt'] },
+      });
+      assert.equal(mixedDuringStale.result.isError, true);
+      assert.match(mixedDuringStale.result.content[0].text, /Workspace roots changed/);
+      assert.equal(mockRoots.recordedCalls.length, callsBeforeMixedStale);
 
       // Two overlapping list_changed notifications: older response must NOT clear stale while newer is still pending
       sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
