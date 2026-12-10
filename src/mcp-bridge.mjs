@@ -501,6 +501,14 @@ export class IdeaBridgeRouter {
       ) {
         return { root: resolved.upstreamRoots[0], implicit: true };
       }
+      if (
+        !this.upstreamRootsStale
+        && resolved.activeLayer.kind === 'fallback'
+        && !resolved.activeLayer.crossSessionAmbiguous
+        && resolved.fallbackRoots.length === 1
+      ) {
+        return { root: resolved.fallbackRoots[0], implicit: true };
+      }
       return '';
     };
 

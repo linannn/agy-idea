@@ -3830,6 +3830,146 @@ test('20. symlink install protection (I01), rerouted relative path anchoring (I0
       await modMock.close();
     }
 
+    // 2b. Single unambiguous SessionStart fallback workspace hint re-anchors relative paths and keeps I1 guard
+    const fbMonoDir = join(tmp, 'mono-fallback');
+    const fbModDir = join(fbMonoDir, 'orders');
+    mkdirSync(join(fbMonoDir, 'src'), { recursive: true });
+    mkdirSync(join(fbModDir, '.idea'), { recursive: true });
+    mkdirSync(join(fbModDir, 'src'), { recursive: true });
+    writeFileSync(join(fbMonoDir, 'settings.gradle.kts'), 'include(":orders")\n');
+    writeFileSync(join(fbMonoDir, 'build.gradle.kts'), '// root\n');
+    writeFileSync(join(fbMonoDir, 'src', 'Root.kt'), 'class Root\n');
+    writeFileSync(join(fbModDir, 'build.gradle.kts'), '// orders\n');
+    const canonFbMono = canonicalizePath(fbMonoDir);
+    const canonFbMod = canonicalizePath(fbModDir);
+
+    const fbParentData = join(tmp, 'data-fallback-sub');
+    mkdirSync(join(fbParentData, 'workspaces'), { recursive: true });
+    writeFileSync(
+      join(fbParentData, 'workspaces', 'session-1.json'),
+      JSON.stringify({ roots: [fbModDir], confirmedJvm: true, updatedAt: Date.now() }),
+    );
+    const fbParentMock = await startMockIdeaServer({ openProjects: [fbMonoDir] });
+    try {
+      const fbParentRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: fbParentMock.url, PLUGIN_DATA: fbParentData },
+      });
+
+      // Uncached retry: fallback submodule -> opened parent re-anchors build.gradle.kts to orders/build.gradle.kts
+      const fbRetryRes = await fbParentRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'build.gradle.kts',
+        line: 1,
+        column: 1,
+      });
+      assert.ok(!fbRetryRes.isError);
+      const fbRetryCalls = fbParentMock.recordedCalls.filter((c) => c.name === 'get_symbol_info');
+      assert.equal(fbRetryCalls.length, 2);
+      assert.equal(canonicalizePath(fbRetryCalls[0].args.projectPath), canonFbMod);
+      assert.equal(fbRetryCalls[0].args.filePath, 'build.gradle.kts');
+      assert.equal(canonicalizePath(fbRetryCalls[1].args.projectPath), canonFbMono);
+      assert.equal(fbRetryCalls[1].args.filePath, 'orders/build.gradle.kts');
+
+      // Cached open parent: single request directly re-anchors relative path
+      const callsBeforeCachedFb = fbParentMock.recordedCalls.length;
+      const fbCachedRes = await fbParentRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'build.gradle.kts',
+        line: 1,
+        column: 1,
+      });
+      assert.ok(!fbCachedRes.isError);
+      const fbCachedCalls = fbParentMock.recordedCalls.slice(callsBeforeCachedFb);
+      assert.equal(fbCachedCalls.length, 1);
+      assert.equal(canonicalizePath(fbCachedCalls[0].args.projectPath), canonFbMono);
+      assert.equal(fbCachedCalls[0].args.filePath, 'orders/build.gradle.kts');
+
+      // Implicit base preserves paths already relative to parent project
+      const fbAlreadyPrefixed = await fbParentRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'orders/build.gradle.kts',
+        line: 1,
+        column: 1,
+      });
+      assert.ok(!fbAlreadyPrefixed.isError);
+      assert.equal(
+        fbParentMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1).args.filePath,
+        'orders/build.gradle.kts',
+      );
+      const fbParentOnlyFile = await fbParentRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'settings.gradle.kts',
+        line: 1,
+        column: 1,
+      });
+      assert.ok(!fbParentOnlyFile.isError);
+      assert.equal(
+        fbParentMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1).args.filePath,
+        'settings.gradle.kts',
+      );
+
+      // Strict layer boundary: argHints does not borrow weak fallbackRoots when upstreamRoots is absent
+      const fbArgHintsRes = await fbParentRouter.callCuratedTool('idea_diagnostics', {
+        files: [join(fbMonoDir, 'src', 'Root.kt'), 'build.gradle.kts'],
+      });
+      assert.ok(!fbArgHintsRes.isError);
+      const fbArgHintsCall = fbParentMock.recordedCalls.filter((c) => c.name === 'lint_files').at(-1);
+      assert.equal(canonicalizePath(fbArgHintsCall.args.projectPath), canonFbMono);
+      assert.deepEqual(fbArgHintsCall.args.files, ['src/Root.kt', 'build.gradle.kts']);
+
+      await fbParentRouter.close();
+    } finally {
+      await fbParentMock.close();
+    }
+
+    // Reverse fallback: SessionStart points to parent, IDEA only opens submodule -> I1 blocks reroute & cached bypass
+    const fbModData = join(tmp, 'data-fallback-parent');
+    mkdirSync(join(fbModData, 'workspaces'), { recursive: true });
+    writeFileSync(
+      join(fbModData, 'workspaces', 'session-1.json'),
+      JSON.stringify({ roots: [fbMonoDir], confirmedJvm: true, updatedAt: Date.now() }),
+    );
+    const fbModMock = await startMockIdeaServer({ openProjects: [fbModDir] });
+    try {
+      const fbModRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: fbModMock.url, PLUGIN_DATA: fbModData },
+      });
+
+      const callsBeforeFbBlock = fbModMock.recordedCalls.length;
+      const blockedFbRename = await fbModRouter.callCuratedTool('idea_rename_symbol', {
+        pathInProject: 'build.gradle.kts',
+        symbolName: 'rootTask',
+        newName: 'renamedTask',
+      });
+      assert.equal(blockedFbRename.isError, true);
+      assert.match(blockedFbRename.content[0].text, /Refusing to reroute/);
+      const fbBlockCalls = fbModMock.recordedCalls.slice(callsBeforeFbBlock);
+      assert.equal(fbBlockCalls.length, 1);
+      assert.equal(canonicalizePath(fbBlockCalls[0].args.projectPath), canonFbMono);
+
+      // Cached open submodule still enforces I1 guard on fallback parent workspace
+      const callsBeforeFbCachedBlock = fbModMock.recordedCalls.length;
+      const blockedFbCachedDiag = await fbModRouter.callCuratedTool('idea_diagnostics', {
+        files: ['build.gradle.kts'],
+      });
+      assert.equal(blockedFbCachedDiag.isError, true);
+      assert.match(blockedFbCachedDiag.content[0].text, /Refusing to reroute/);
+      const fbCachedBlockCalls = fbModMock.recordedCalls.slice(callsBeforeFbCachedBlock);
+      assert.equal(fbCachedBlockCalls.length, 1);
+      assert.equal(canonicalizePath(fbCachedBlockCalls[0].args.projectPath), canonFbMono);
+
+      // Parent-relative path inside the opened submodule still strips prefix and succeeds
+      const allowedFbSub = await fbModRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'orders/build.gradle.kts',
+        line: 1,
+        column: 1,
+      });
+      assert.ok(!allowedFbSub.isError);
+      const allowedFbSubCall = fbModMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1);
+      assert.equal(canonicalizePath(allowedFbSubCall.args.projectPath), canonFbMod);
+      assert.equal(allowedFbSubCall.args.filePath, 'build.gradle.kts');
+
+      await fbModRouter.close();
+    } finally {
+      await fbModMock.close();
+    }
+
     // 3. I03: notifications/roots/list_changed blocks stale-root routing on timeout until latest roots/list settles
     const svcA = join(tmp, 'svc-a');
     const svcB = join(tmp, 'svc-b');
