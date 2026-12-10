@@ -172,14 +172,29 @@ export function isSubpathOrEqual(parentPath, childPath) {
   return Boolean(rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
 }
 
-export function toProjectRelativePath(projectRoot, filePath) {
+export function toProjectRelativePath(projectRoot, filePath, relativeBase = '') {
   if (!filePath || typeof filePath !== 'string') return filePath;
   const trimmed = filePath.trim();
   if (!trimmed || isVirtualIdePath(trimmed)) return trimmed;
 
   const normalizedInput = trimmed.startsWith('file://') ? canonicalizePath(trimmed) : trimmed;
   if (!isAbsolute(normalizedInput)) {
-    return toPosixPath(normalizedInput).replace(/^\.\//, '');
+    const relPosix = toPosixPath(normalizedInput).replace(/^\.\//, '');
+    const baseRoot = typeof relativeBase === 'string' ? relativeBase : (relativeBase?.root || '');
+    const implicitBase = typeof relativeBase === 'object' && relativeBase?.implicit === true;
+    if (baseRoot && projectRoot && !pathsEqual(baseRoot, projectRoot)) {
+      const anchored = canonicalizePath(resolve(baseRoot, relPosix));
+      if (anchored && isSubpathOrEqual(projectRoot, anchored)) {
+        if (implicitBase && !existsSync(anchored)) {
+          const directCandidate = canonicalizePath(resolve(projectRoot, relPosix));
+          if (directCandidate && isSubpathOrEqual(projectRoot, directCandidate) && existsSync(directCandidate)) {
+            return relPosix;
+          }
+        }
+        return toProjectRelativePath(projectRoot, anchored);
+      }
+    }
+    return relPosix;
   }
   if (!projectRoot) {
     return toPosixPath(normalizedInput);

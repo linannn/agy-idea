@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,27 @@ function installPlugin() {
   if (pathsEqual(ROOT, PLUGIN_DIR)) {
     console.log(`[install] ${PLUGIN_DIR} already resolves to source repo ${ROOT} (v${PKG_VERSION}); skipped copy`);
     process.exit(0);
+  }
+
+  let pluginDirStat = null;
+  try {
+    pluginDirStat = lstatSync(PLUGIN_DIR);
+  } catch {
+    pluginDirStat = null;
+  }
+  if (pluginDirStat?.isSymbolicLink()) {
+    let linkTarget = '';
+    try {
+      linkTarget = readlinkSync(PLUGIN_DIR);
+    } catch {
+      linkTarget = '';
+    }
+    const targetHint = linkTarget ? ` -> ${linkTarget}` : '';
+    console.error(
+      `[install] Refusing to overwrite symlinked plugin dir ${PLUGIN_DIR}${targetHint} from ${ROOT}. `
+      + 'Remove the symlink first if you want to install a standalone copy.',
+    );
+    process.exit(1);
   }
 
   copyPluginBundle(PLUGIN_DIR, { cleanSubdirs: true });

@@ -110,6 +110,7 @@ export class IdeaBridgeRouter {
     this.knownOpenProjects = [];
     this.knownOpenProjectsUpdatedAt = 0;
     this.upstreamRoots = [];
+    this.upstreamRootsStale = false;
   }
 
   _getFreshOpenProjects() {
@@ -139,6 +140,11 @@ export class IdeaBridgeRouter {
       }
     }
     this.upstreamRoots = [...new Set(paths)];
+    this.upstreamRootsStale = false;
+  }
+
+  markUpstreamRootsStale() {
+    this.upstreamRootsStale = true;
   }
 
   _retireClient(client) {
@@ -425,8 +431,37 @@ export class IdeaBridgeRouter {
     }
 
     const deadlineMs = Number.isFinite(options?.deadlineMs) ? options.deadlineMs : null;
-    const executeWithRoot = async (activeClient, projectRoot, { probeFirstOnBatch = false } = {}) => {
-      const steps = toolDef.buildSteps(rawArgs || {}, projectRoot);
+    const probeSentinel = this._getProbeSentinelPath();
+    const staleRootsResult = () => ({
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: '[agy-idea] Workspace roots changed and the host has not yet returned the updated roots/list. Retry shortly or pass explicit `projectPath`.',
+        },
+      ],
+    });
+    const getRelativeBaseRoot = (resolved) => resolved.explicitProjectPath
+      || (resolved.activeLayer.kind === 'upstreamRoots' && resolved.upstreamRoots.length === 1
+        ? { root: resolved.upstreamRoots[0], implicit: true }
+        : '');
+
+    const initialResolved = this._resolveProjectCandidates(toolDef, rawArgs);
+    if (
+      this.upstreamRootsStale
+      && initialResolved.activeLayer.kind !== 'explicit'
+      && initialResolved.activeLayer.kind !== 'argHints'
+    ) {
+      return staleRootsResult();
+    }
+    const initialRelativeBaseRoot = getRelativeBaseRoot(initialResolved);
+
+    const executeWithRoot = async (
+      activeClient,
+      projectRoot,
+      { probeFirstOnBatch = false, relativeBaseRoot = initialRelativeBaseRoot } = {},
+    ) => {
+      const steps = toolDef.buildSteps(rawArgs || {}, projectRoot, relativeBaseRoot);
       const runOneStep = async (step) => {
         if (this._closeEpoch !== callCloseEpoch) {
           throw new Error('IDEA MCP bridge was closed during request.');
@@ -498,15 +533,13 @@ export class IdeaBridgeRouter {
       return { failedStep: null, stepResults };
     };
 
-    const probeSentinel = this._getProbeSentinelPath();
-    const initialResolved = this._resolveProjectCandidates(toolDef, rawArgs);
     const initialRoot = this._selectProjectRoot(toolDef, rawArgs, initialResolved);
     let activeRoot = initialRoot;
     const probeFirstOnBatch =
       !initialRoot
       || initialRoot === probeSentinel
       || (!initialResolved.explicitProjectPath && this._getFreshOpenProjects().length === 0);
-    const plannedSteps = toolDef.buildSteps(rawArgs || {}, initialRoot);
+    const plannedSteps = toolDef.buildSteps(rawArgs || {}, initialRoot, initialRelativeBaseRoot);
     const canReplayOnDisconnect = plannedSteps.every((s) => !NON_IDEMPOTENT_UPSTREAM_TOOLS.has(s.tool));
     let outcome;
     try {
@@ -575,6 +608,9 @@ export class IdeaBridgeRouter {
       if (openProjects.length > 0) {
         const resolved = this._resolveProjectCandidates(toolDef, rawArgs);
         const layer = resolved.activeLayer;
+        if (this.upstreamRootsStale && layer.kind !== 'explicit' && layer.kind !== 'argHints') {
+          return staleRootsResult();
+        }
         const layerMatches = this._matchLayerAgainstOpenProjects(layer, openProjects);
         const matchedCanon = !layer.crossSessionAmbiguous && layerMatches.length === 1 ? layerMatches[0] : '';
         const ambiguousMatches = layerMatches.length > 1 ? layerMatches : [];
@@ -595,7 +631,10 @@ export class IdeaBridgeRouter {
           }
           try {
             activeRoot = targetProjectPath;
-            outcome = await executeWithRoot(client, targetProjectPath, { probeFirstOnBatch: false });
+            outcome = await executeWithRoot(client, targetProjectPath, {
+              probeFirstOnBatch: false,
+              relativeBaseRoot: getRelativeBaseRoot(resolved),
+            });
           } catch (err) {
             return {
               isError: true,
@@ -738,6 +777,7 @@ export function startStdioMcpServer({
   let upstreamSupportsRoots = false;
   let nextServerReqId = 1;
   let lastAppliedRootsSeq = 0;
+  let staleRootsUntilSeq = 0;
   let inFlight = 0;
   let inputEnded = false;
   let shutdownStarted = false;
@@ -764,7 +804,7 @@ export function startStdioMcpServer({
   };
 
   const requestUpstreamRoots = () => {
-    if (!upstreamSupportsRoots) return;
+    if (!upstreamSupportsRoots) return 0;
     const seq = nextServerReqId++;
     const reqId = `agy_idea_roots_${seq}`;
     let resolveRoots;
@@ -791,7 +831,7 @@ export function startStdioMcpServer({
       if (oldestKey !== undefined) pendingUpstreamRequests.delete(oldestKey);
     }
     pendingUpstreamRequests.set(reqId, { kind: 'roots/list', seq });
-    pendingRootsHandlers.set(reqId, { timer, finish: finishRoots });
+    pendingRootsHandlers.set(reqId, { seq, timer, finish: finishRoots });
     pendingRootsPromise = rootsPromise;
     writeMessage({
       jsonrpc: '2.0',
@@ -799,6 +839,7 @@ export function startStdioMcpServer({
       method: 'roots/list',
       params: {},
     });
+    return seq;
   };
 
   const handleIncomingMessage = async (msg) => {
@@ -809,9 +850,18 @@ export function startStdioMcpServer({
       const pending = pendingUpstreamRequests.get(msg.id);
       pendingUpstreamRequests.delete(msg.id);
       if (pending?.kind === 'roots/list') {
-        if (pending.seq > lastAppliedRootsSeq && Array.isArray(msg.result?.roots)) {
+        if (pending.seq > lastAppliedRootsSeq) {
           lastAppliedRootsSeq = pending.seq;
-          router.setUpstreamRoots(msg.result.roots);
+          router.setUpstreamRoots(Array.isArray(msg.result?.roots) ? msg.result.roots : []);
+          if (lastAppliedRootsSeq < staleRootsUntilSeq) {
+            router.markUpstreamRootsStale();
+          } else {
+            for (const entry of [...pendingRootsHandlers.values()]) {
+              if (entry.seq <= lastAppliedRootsSeq) {
+                entry.finish();
+              }
+            }
+          }
         }
         pendingRootsHandlers.get(msg.id)?.finish();
       }
@@ -823,7 +873,11 @@ export function startStdioMcpServer({
       if (msg.method === 'notifications/initialized') {
         requestUpstreamRoots();
       } else if (msg.method === 'notifications/roots/list_changed') {
-        requestUpstreamRoots();
+        const seq = requestUpstreamRoots();
+        if (seq > 0) {
+          staleRootsUntilSeq = seq;
+          router.markUpstreamRootsStale();
+        }
       }
       return;
     }
@@ -876,7 +930,12 @@ export function startStdioMcpServer({
         const toolName = String(params?.name || '');
         const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
         if (pendingRootsPromise && !(typeof toolArgs.projectPath === 'string' && toolArgs.projectPath.trim())) {
-          await pendingRootsPromise;
+          const waitDeadline = Date.now() + rootsTimeoutMs;
+          while (pendingRootsPromise && !shutdownStarted && Date.now() < waitDeadline) {
+            const current = pendingRootsPromise;
+            await current;
+            if (pendingRootsPromise === current) break;
+          }
           if (shutdownStarted) return;
         }
         const result = await router.callCuratedTool(toolName, toolArgs);

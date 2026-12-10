@@ -333,11 +333,11 @@ function cleanUndefined(obj) {
   return out;
 }
 
-function normalizePathArray(projectRoot, arr) {
+function normalizePathArray(projectRoot, arr, baseRoot = '') {
   if (!Array.isArray(arr)) return undefined;
   const normalized = arr
     .filter((item) => typeof item === 'string' && item.trim())
-    .map((item) => toProjectRelativePath(projectRoot, item));
+    .map((item) => toProjectRelativePath(projectRoot, item, baseRoot));
   return normalized.length > 0 ? normalized : undefined;
 }
 
@@ -383,11 +383,11 @@ export const CORE_TOOL_DEFINITIONS = [
       if (typeof args?.filePath === 'string') return [args.filePath];
       return [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       const rawFiles = Array.isArray(args?.files)
         ? args.files
         : (typeof args?.filePath === 'string' ? [args.filePath] : []);
-      const files = normalizePathArray(projectRoot, rawFiles) || [];
+      const files = normalizePathArray(projectRoot, rawFiles, baseRoot) || [];
       const minSeverity = args?.min_severity === 'warning' ? 'warning' : 'error';
       return [
         {
@@ -450,12 +450,12 @@ export const CORE_TOOL_DEFINITIONS = [
       const { entries } = extractReadEntries(args);
       return entries.map((e) => e.rawPath).filter((p) => !isVirtualIdePath(p));
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       const { isBatch, entries } = extractReadEntries(args);
       return entries.map((entry) => {
         const normalizedPath = isVirtualIdePath(entry.rawPath)
           ? entry.rawPath
-          : toProjectRelativePath(projectRoot, entry.rawPath);
+          : toProjectRelativePath(projectRoot, entry.rawPath, baseRoot);
         return {
           tool: 'read_file',
           meta: {
@@ -573,12 +573,12 @@ export const CORE_TOOL_DEFINITIONS = [
     extractPathHints(args) {
       return typeof args?.filePath === 'string' ? [args.filePath] : [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       return [
         {
           tool: 'get_symbol_info',
           args: {
-            filePath: toProjectRelativePath(projectRoot, args?.filePath),
+            filePath: toProjectRelativePath(projectRoot, args?.filePath, baseRoot),
             line: Number(args?.line),
             column: Number(args?.column),
           },
@@ -630,9 +630,9 @@ export const CORE_TOOL_DEFINITIONS = [
     extractPathHints(args) {
       return Array.isArray(args?.paths) ? args.paths : [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       const { isBatch, queries } = extractSearchQueries(args);
-      const normalizedPaths = normalizePathArray(projectRoot, args?.paths);
+      const normalizedPaths = normalizePathArray(projectRoot, args?.paths, baseRoot);
       const includeExternal = typeof args?.include_external === 'boolean' ? args.include_external : undefined;
       const limit = Number.isInteger(args?.limit) ? args.limit : undefined;
       return queries.map((qStr) => ({
@@ -783,13 +783,13 @@ export const CORE_TOOL_DEFINITIONS = [
       const p = args?.pathInProject || args?.filePath;
       return typeof p === 'string' ? [p] : [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       const rawPath = args?.pathInProject || args?.filePath || '';
       return [
         {
           tool: 'rename_refactoring',
           args: {
-            pathInProject: toProjectRelativePath(projectRoot, rawPath),
+            pathInProject: toProjectRelativePath(projectRoot, rawPath, baseRoot),
             symbolName: String(args?.symbolName || ''),
             newName: String(args?.newName || ''),
           },
@@ -854,14 +854,14 @@ export const CORE_TOOL_DEFINITIONS = [
       }
       return hints;
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       return [
         {
           tool: 'execute_run_configuration',
           args: cleanUndefined({
             configurationName: typeof args?.configurationName === 'string' ? args.configurationName : undefined,
             filePath: typeof args?.filePath === 'string' && args.filePath.trim()
-              ? toProjectRelativePath(projectRoot, args.filePath)
+              ? toProjectRelativePath(projectRoot, args.filePath, baseRoot)
               : undefined,
             line: Number.isInteger(args?.line) ? args.line : undefined,
             timeout: Number.isInteger(args?.timeout) ? args.timeout : undefined,
@@ -901,13 +901,13 @@ export const CORE_TOOL_DEFINITIONS = [
     extractPathHints(args) {
       return Array.isArray(args?.filesToRebuild) ? args.filesToRebuild : [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       return [
         {
           tool: 'build_project',
           args: cleanUndefined({
             rebuild: typeof args?.rebuild === 'boolean' ? args.rebuild : undefined,
-            filesToRebuild: normalizePathArray(projectRoot, args?.filesToRebuild),
+            filesToRebuild: normalizePathArray(projectRoot, args?.filesToRebuild, baseRoot),
             timeout: Number.isInteger(args?.timeout) ? args.timeout : undefined,
           }),
         },
@@ -948,14 +948,14 @@ export const DEBUGGER_CORE_TOOL_DEFINITIONS = [
       }
       return hints;
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       return [
         {
           tool: 'xdebug_start_debugger_session',
           args: cleanUndefined({
             configurationName: args?.configurationName,
             filePath: typeof args?.filePath === 'string' && args.filePath.trim()
-              ? toProjectRelativePath(projectRoot, args.filePath)
+              ? toProjectRelativePath(projectRoot, args.filePath, baseRoot)
               : undefined,
             line: Number.isInteger(args?.line) ? args.line : undefined,
             timeout: Number.isInteger(args?.timeout) && args.timeout > 0 ? args.timeout : undefined,
@@ -995,9 +995,9 @@ export const DEBUGGER_CORE_TOOL_DEFINITIONS = [
     extractPathHints(args) {
       return typeof args?.filePath === 'string' ? [args.filePath] : [];
     },
-    buildSteps(args, projectRoot) {
+    buildSteps(args, projectRoot, baseRoot = '') {
       const relFile = typeof args?.filePath === 'string' && args.filePath.trim()
-        ? toProjectRelativePath(projectRoot, args.filePath)
+        ? toProjectRelativePath(projectRoot, args.filePath, baseRoot)
         : undefined;
       if (args?.op === 'remove') {
         return [

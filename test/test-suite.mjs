@@ -3566,3 +3566,338 @@ test('19. review fixes: explicit projectPath ignores stale parent/child cache ma
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('20. symlink install protection (I01), rerouted relative path anchoring (I02), and stale roots/list_changed guard (I03)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-idea-i01-i03-'));
+  try {
+    // 1. I01: install-plugin.mjs refuses to overwrite a plugin dir symlink pointing to another checkout (or dangling target)
+    const otherCheckout = join(tmp, 'checkout-a');
+    mkdirSync(join(otherCheckout, 'src'), { recursive: true });
+    mkdirSync(join(otherCheckout, 'skills'), { recursive: true });
+    const sentinelSrc = join(otherCheckout, 'src', 'uncommitted.mjs');
+    const sentinelSkill = join(otherCheckout, 'skills', 'draft.md');
+    const sentinelManifest = join(otherCheckout, 'plugin.json');
+    writeFileSync(sentinelSrc, 'export const keep = true;\n');
+    writeFileSync(sentinelSkill, '# keep me\n');
+    writeFileSync(sentinelManifest, JSON.stringify({ name: 'agy-idea', version: '0.0.0-dev' }));
+
+    const runInstallWithHome = (homeDir) => new Promise((resolve) => {
+      const proc = spawn(process.execPath, [join(REPO_ROOT, 'scripts', 'install-plugin.mjs')], {
+        env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      proc.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+      proc.stderr.on('data', (d) => { err += d.toString('utf-8'); });
+      proc.on('close', (code) => resolve({ code, out, err }));
+    });
+
+    const otherHome = join(tmp, 'home-other-checkout');
+    const otherPluginsParent = join(otherHome, '.gemini', 'config', 'plugins');
+    mkdirSync(otherPluginsParent, { recursive: true });
+    const otherPluginLink = join(otherPluginsParent, 'agy-idea');
+    symlinkSync(otherCheckout, otherPluginLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const otherInstall = await runInstallWithHome(otherHome);
+    assert.equal(otherInstall.code, 1, 'install-plugin must fail when plugin dir symlinks to another checkout');
+    assert.match(otherInstall.err, /Refusing to overwrite symlinked plugin dir/);
+    assert.ok(lstatSync(otherPluginLink).isSymbolicLink(), 'Existing symlink must remain intact');
+    assert.equal(readFileSync(sentinelSrc, 'utf-8'), 'export const keep = true;\n');
+    assert.equal(readFileSync(sentinelSkill, 'utf-8'), '# keep me\n');
+    assert.equal(JSON.parse(readFileSync(sentinelManifest, 'utf-8')).version, '0.0.0-dev');
+
+    const danglingHome = join(tmp, 'home-dangling');
+    const danglingPluginsParent = join(danglingHome, '.gemini', 'config', 'plugins');
+    mkdirSync(danglingPluginsParent, { recursive: true });
+    const danglingLink = join(danglingPluginsParent, 'agy-idea');
+    symlinkSync(join(tmp, 'deleted-checkout'), danglingLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const danglingInstall = await runInstallWithHome(danglingHome);
+    assert.equal(danglingInstall.code, 1, 'install-plugin must fail on dangling plugin dir symlink');
+    assert.match(danglingInstall.err, /Refusing to overwrite symlinked plugin dir/);
+    assert.ok(lstatSync(danglingLink).isSymbolicLink());
+
+    // 2. I02: relative file paths are re-anchored when routing switches between submodule and parent project
+    const monoDir = join(tmp, 'mono-i02');
+    const modDir = join(monoDir, 'module');
+    mkdirSync(join(monoDir, 'src'), { recursive: true });
+    mkdirSync(join(modDir, 'src'), { recursive: true });
+    writeFileSync(join(monoDir, 'settings.gradle'), 'include(":module")\n');
+    writeFileSync(join(modDir, 'build.gradle'), 'plugins { id "java" }\n');
+    writeFileSync(join(monoDir, 'src', 'Item.kt'), 'class RootItem\n');
+    writeFileSync(join(modDir, 'src', 'Item.kt'), 'class ModuleItem\n');
+    const canonMono = canonicalizePath(monoDir);
+    const canonMod = canonicalizePath(modDir);
+
+    const parentMock = await startMockIdeaServer({ openProjects: [monoDir] });
+    try {
+      const parentRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: parentMock.url, PLUGIN_DATA: join(tmp, 'data-i02-parent') },
+      });
+
+      const symRes = await parentRouter.callCuratedTool('idea_symbol_info', {
+        projectPath: modDir,
+        filePath: 'src/Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.ok(!symRes.isError);
+      const symCalls = parentMock.recordedCalls.filter((c) => c.name === 'get_symbol_info');
+      assert.equal(symCalls.length, 2);
+      assert.equal(canonicalizePath(symCalls[0].args.projectPath), canonMod);
+      assert.equal(symCalls[0].args.filePath, 'src/Item.kt');
+      assert.equal(canonicalizePath(symCalls[1].args.projectPath), canonMono);
+      assert.equal(symCalls[1].args.filePath, 'module/src/Item.kt');
+
+      const renameRes = await parentRouter.callCuratedTool('idea_rename_symbol', {
+        projectPath: modDir,
+        pathInProject: 'src/Item.kt',
+        symbolName: 'ModuleItem',
+        newName: 'RenamedItem',
+      });
+      assert.ok(!renameRes.isError);
+      const renameCalls = parentMock.recordedCalls.filter((c) => c.name === 'rename_refactoring');
+      assert.equal(renameCalls.length, 2);
+      assert.equal(canonicalizePath(renameCalls[1].args.projectPath), canonMono);
+      assert.equal(renameCalls[1].args.pathInProject, 'module/src/Item.kt');
+
+      const searchRes = await parentRouter.callCuratedTool('idea_search_symbol', {
+        projectPath: modDir,
+        q: 'ModuleItem',
+        paths: ['.'],
+      });
+      assert.ok(!searchRes.isError);
+      const searchCalls = parentMock.recordedCalls.filter((c) => c.name === 'search_symbol');
+      assert.deepEqual(searchCalls[searchCalls.length - 1].args.paths, ['module']);
+
+      // Implicit single upstreamRoot on submodule also re-anchors relative path to opened parent
+      parentRouter.setUpstreamRoots([pathToFileURL(modDir).href]);
+      const wsSymRes = await parentRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'src/Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.ok(!wsSymRes.isError);
+      const lastSym = parentMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1);
+      assert.equal(canonicalizePath(lastSym.args.projectPath), canonMono);
+      assert.equal(lastSym.args.filePath, 'module/src/Item.kt');
+
+      // Implicit base fallback must not match files outside projectRoot via leading ".."
+      const outsidePeer = join(tmp, 'outside-peer.kt');
+      writeFileSync(outsidePeer, 'class Outside\n');
+      assert.equal(
+        toProjectRelativePath(monoDir, '../outside-peer.kt', { root: modDir, implicit: true }),
+        'outside-peer.kt',
+        'Relative path escaping baseRoot into projectRoot must re-anchor inside projectRoot rather than matching external file',
+      );
+
+      await parentRouter.close();
+    } finally {
+      await parentMock.close();
+    }
+
+    // Reverse (parent -> submodule) and subdirectory workspace non-duplication
+    const modMock = await startMockIdeaServer({ openProjects: [modDir] });
+    try {
+      const modRouter = new IdeaBridgeRouter({
+        env: { AGY_IDEA_MCP_URL: modMock.url, PLUGIN_DATA: join(tmp, 'data-i02-mod') },
+      });
+
+      const fromParent = await modRouter.callCuratedTool('idea_symbol_info', {
+        projectPath: monoDir,
+        filePath: 'module/src/Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.ok(!fromParent.isError);
+      const fromParentCall = modMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1);
+      assert.equal(canonicalizePath(fromParentCall.args.projectPath), canonMod);
+      assert.equal(fromParentCall.args.filePath, 'src/Item.kt');
+
+      // Already submodule-relative path passed with parent projectPath is preserved when outside submodule
+      const keepSubRel = await modRouter.callCuratedTool('idea_symbol_info', {
+        projectPath: monoDir,
+        filePath: 'src/Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.ok(!keepSubRel.isError);
+      const keepSubCall = modMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1);
+      assert.equal(keepSubCall.args.filePath, 'src/Item.kt');
+
+      // Subdirectory workspace root does not duplicate "src/" when caller passes project-relative path,
+      // while workspace-relative "Item.kt" re-anchors to "src/Item.kt"
+      modRouter.setUpstreamRoots([pathToFileURL(join(modDir, 'src')).href]);
+      await modRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'src/Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.equal(modMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1).args.filePath, 'src/Item.kt');
+      await modRouter.callCuratedTool('idea_symbol_info', {
+        filePath: 'Item.kt',
+        line: 1,
+        column: 7,
+      });
+      assert.equal(modMock.recordedCalls.filter((c) => c.name === 'get_symbol_info').at(-1).args.filePath, 'src/Item.kt');
+
+      await modRouter.close();
+    } finally {
+      await modMock.close();
+    }
+
+    // 3. I03: notifications/roots/list_changed blocks stale-root routing on timeout until latest roots/list settles
+    const svcA = join(tmp, 'svc-a');
+    const svcB = join(tmp, 'svc-b');
+    mkdirSync(join(svcA, 'src'), { recursive: true });
+    mkdirSync(join(svcB, 'src'), { recursive: true });
+    writeFileSync(join(svcA, 'pom.xml'), '<project/>');
+    writeFileSync(join(svcB, 'pom.xml'), '<project/>');
+    const fileB = join(svcB, 'src', 'App.kt');
+    writeFileSync(fileB, 'class AppB\n');
+    const canonA = canonicalizePath(svcA);
+    const canonB = canonicalizePath(svcB);
+
+    const mockRoots = await startMockIdeaServer({ openProjects: [svcA, svcB] });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const handle = startStdioMcpServer({
+        input,
+        output,
+        env: { AGY_IDEA_MCP_URL: mockRoots.url, PLUGIN_DATA: join(tmp, 'data-i03-roots') },
+        rootsTimeoutMs: 40,
+      });
+
+      let outBuf = '';
+      const rootsReqIds = [];
+      const waiters = new Map();
+      output.on('data', (chunk) => {
+        outBuf += chunk.toString('utf-8');
+        let idx;
+        while ((idx = outBuf.indexOf('\n')) !== -1) {
+          const line = outBuf.slice(0, idx).trim();
+          outBuf = outBuf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'roots/list' && msg.id !== undefined) {
+            rootsReqIds.push(msg.id);
+          } else if (msg.id !== undefined) {
+            const w = waiters.get(msg.id);
+            if (w) {
+              waiters.delete(msg.id);
+              w(msg);
+            }
+          }
+        }
+      });
+
+      const sendRpc = (msg) => input.write(`${JSON.stringify(msg)}\n`);
+      const callAndWait = (id, method, params) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting for RPC id=${id}`)), 3_000);
+        waiters.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        sendRpc({ jsonrpc: '2.0', id, method, params });
+      });
+
+      await callAndWait(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: { roots: { listChanged: true } } });
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(rootsReqIds.length, 1);
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[0], result: { roots: [{ uri: pathToFileURL(svcA).href }] } });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const initialSearch = await callAndWait(2, 'tools/call', { name: 'idea_search_symbol', arguments: { q: 'Alpha' } });
+      assert.ok(!initialSearch.result.isError);
+      assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonA);
+
+      // Workspace switches A -> B, host delays roots/list past 40ms timeout
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 65));
+      assert.equal(rootsReqIds.length, 2);
+
+      const callsBeforeStale = mockRoots.recordedCalls.length;
+      const staleSearch = await callAndWait(3, 'tools/call', { name: 'idea_search_symbol', arguments: { q: 'Beta' } });
+      assert.equal(staleSearch.result.isError, true);
+      assert.match(staleSearch.result.content[0].text, /Workspace roots changed/);
+      const staleRename = await callAndWait(4, 'tools/call', {
+        name: 'idea_rename_symbol',
+        arguments: { pathInProject: 'src/App.kt', symbolName: 'Old', newName: 'New' },
+      });
+      assert.equal(staleRename.result.isError, true);
+      assert.match(staleRename.result.content[0].text, /Workspace roots changed/);
+      assert.equal(mockRoots.recordedCalls.length, callsBeforeStale, 'Stale roots must never route tool calls to old project A');
+
+      // Explicit projectPath and absolute file arguments still succeed while roots/list is pending
+      const explicitDuringStale = await callAndWait(5, 'tools/call', {
+        name: 'idea_search_symbol',
+        arguments: { q: 'ExplicitB', projectPath: svcB },
+      });
+      assert.ok(!explicitDuringStale.result.isError);
+      assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonB);
+
+      const absDuringStale = await callAndWait(6, 'tools/call', {
+        name: 'idea_diagnostics',
+        arguments: { files: [fileB] },
+      });
+      assert.ok(!absDuringStale.result.isError);
+      assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonB);
+
+      // Two overlapping list_changed notifications: older response must NOT clear stale while newer is still pending
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 65));
+      assert.equal(rootsReqIds.length, 3);
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[1], result: { roots: [{ uri: pathToFileURL(svcA).href }] } });
+      await new Promise((r) => setTimeout(r, 15));
+      const stillStale = await callAndWait(7, 'tools/call', { name: 'idea_search_symbol', arguments: { q: 'StillStale' } });
+      assert.equal(stillStale.result.isError, true);
+      assert.match(stillStale.result.content[0].text, /Workspace roots changed/);
+
+      // Latest roots/list response settles to svcB and unblocks relative calls
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[2], result: { roots: [{ uri: pathToFileURL(svcB).href }] } });
+      await new Promise((r) => setTimeout(r, 15));
+      const settledSearch = await callAndWait(8, 'tools/call', { name: 'idea_search_symbol', arguments: { q: 'Gamma' } });
+      assert.ok(!settledSearch.result.isError);
+      assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonB);
+
+      // Error response to roots/list clears stale cached roots instead of deadlocking or routing to old project
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(rootsReqIds.length, 4);
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[3], error: { code: -32601, message: 'roots/list unsupported' } });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handle.router.upstreamRoots, []);
+      assert.equal(handle.router.upstreamRootsStale, false);
+
+      // Empty result object `{}` (omitted `roots` field) also clears stale instead of wedging forever
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(rootsReqIds.length, 5);
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[4], result: {} });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handle.router.upstreamRoots, []);
+      assert.equal(handle.router.upstreamRootsStale, false);
+
+      // Overlapping list_changed while tools/call is waiting seamlessly follows newer in-flight roots/list
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(rootsReqIds.length, 6);
+      const overlappingCall = callAndWait(9, 'tools/call', { name: 'idea_search_symbol', arguments: { q: 'Delta' } });
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(rootsReqIds.length, 7);
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[5], result: { roots: [{ uri: pathToFileURL(svcA).href }] } });
+      sendRpc({ jsonrpc: '2.0', id: rootsReqIds[6], result: { roots: [{ uri: pathToFileURL(svcB).href }] } });
+      const overlappingRes = await overlappingCall;
+      assert.ok(!overlappingRes.result.isError, `Expected overlapping call to settle on svcB, got: ${JSON.stringify(overlappingRes)}`);
+      assert.equal(canonicalizePath(mockRoots.recordedCalls.at(-1).args.projectPath), canonB);
+
+      await handle.close();
+    } finally {
+      await mockRoots.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
